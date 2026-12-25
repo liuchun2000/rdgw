@@ -88,6 +88,10 @@ func (w *wsWrapper) Close() error {
 }
 
 func (w *wsWrapper) setupDeadline() {
+	// 同步上游 PR #368：gorilla/websocket 的 SetWriteDeadline 无内部锁，
+	// 与 WriteMessage 并发调用会触发数据竞争；写 deadline 统一由 WriteMessage
+	// 在持 writeMu 时设置，控制帧 handler 只延长读 deadline，
+	// 同时避免 pong handler 在读循环中等待写锁而阻塞心跳。
 	w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
 	w.conn.SetPingHandler(func(string) error {
 		deadline := time.Now().Add(PingWaitDuration)
@@ -99,16 +103,10 @@ func (w *wsWrapper) setupDeadline() {
 		if err != nil {
 			return err
 		}
-		if err := w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration)); err != nil {
-			return err
-		}
-		return w.conn.SetWriteDeadline(time.Now().Add(PingWaitDuration))
+		return w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
 	})
 	w.conn.SetPongHandler(func(string) error {
-		if err := w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration)); err != nil {
-			return err
-		}
-		return w.conn.SetWriteDeadline(time.Now().Add(PingWaitDuration))
+		return w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
 	})
 
 }

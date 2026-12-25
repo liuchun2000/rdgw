@@ -2,6 +2,7 @@ package rdgw
 
 import (
 	"context"
+	"io"
 	"math/rand"
 	"reflect"
 	"sync"
@@ -195,5 +196,48 @@ func TestSession_CloseDeadlock(t *testing.T) {
 		// Close returned. Test passed.
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close() did not return within 2s, possible deadlock")
+	}
+}
+
+// blockingWSConn 让 Serve 的读循环停留在 NextReader，模拟无流量的健康 WebSocket。
+type blockingWSConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *blockingWSConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *blockingWSConn) NextReader() (int, io.Reader, error) {
+	<-c.closed
+	return 0, nil, io.EOF
+}
+
+func (c *blockingWSConn) WriteControl(int, time.Time, []byte) error { return nil }
+func (c *blockingWSConn) WriteMessage(int, time.Time, []byte) error { return nil }
+
+// 移植上游 PR #265 的回归测试：ConnectToProxyWithDialer 产生的 go Serve() + defer Close()
+// 会让 startPings 与 stopPings 并发访问 pingCancel，需在 -race 下验证无数据竞争。
+func TestSessionCloseDoesNotRaceServeStartup(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		conn := &blockingWSConn{closed: make(chan struct{})}
+		s := newSession(int64(i), "race-probe", conn)
+		s.client = true
+
+		ctx, cancel := context.WithCancel(context.Background())
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			_, _ = s.Serve(ctx)
+		}()
+
+		s.Close()
+
+		_ = conn.Close()
+		cancel()
+		<-served
+		s.pingWait.Wait()
 	}
 }

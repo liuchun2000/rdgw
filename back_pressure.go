@@ -70,6 +70,9 @@ func (b *backPressure) Resume() error {
 		return fmt.Errorf("resume connection: %w", err)
 	}
 	b.paused = false
+	// 同步上游 PR #318：本地 Resume 清除暂停标记后需唤醒已在 Wait 中阻塞的写者，
+	// 否则读缓冲自行排空时（未收到远端 OnResume）双向流会一直挂起。
+	b.cond.Broadcast()
 	return nil
 }
 

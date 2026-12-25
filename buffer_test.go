@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -62,6 +63,38 @@ func TestExceedBuffer(t *testing.T) {
 
 	assert.Equal(t, 4096*4096, len(resp2Body))
 	assert.Equal(t, 4096*4096, len(respBody))
+}
+
+func TestBackPressureResumeWakesWaiter(t *testing.T) {
+	s := newSession(1, "test", fakeWSConn{
+		writeMessageCallback: func(int, time.Time, []byte) error { return nil },
+	})
+	c := newConnection(1, s, "tcp", "127.0.0.1:80")
+	b := c.backPressure
+
+	if err := b.Pause(); err != nil {
+		t.Fatal(err)
+	}
+
+	b.cond.L.Lock()
+	woke := make(chan struct{})
+	go func() {
+		defer close(woke)
+		b.Wait(func() {})
+	}()
+	b.cond.L.Unlock()
+
+	// 确保 Wait 已进入 cond.Wait，再执行本地 Resume。
+	time.Sleep(10 * time.Millisecond)
+	if err := b.Resume(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-woke:
+	case <-time.After(time.Second):
+		t.Fatal("Resume did not wake the writer waiting in backPressure.Wait")
+	}
 }
 
 func newTestServer(ctx context.Context) (string, *Server, error) {
