@@ -29,6 +29,17 @@ func TestExceedBuffer(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 修复 CI 偶发失败：WebSocket 握手完成后客户端 onConnect 即返回，
+	// 但服务端此时可能尚未执行 sessionManager.add；等待服务端注册完成再拨号，
+	// 否则首个请求会立即报 "failed to find Session for client client"。
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for !server.HasSession("client") {
+		if time.Now().After(waitDeadline) {
+			t.Fatal("server did not register client session in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	client := http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, proto, address string) (net.Conn, error) {
