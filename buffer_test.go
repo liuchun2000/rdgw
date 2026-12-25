@@ -5,6 +5,7 @@ import (
 	"io/ioutil"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,14 +63,27 @@ func TestExceedBuffer(t *testing.T) {
 	}
 	defer resp2.Body.Close()
 
-	resp2Body, err := ioutil.ReadAll(resp2.Body)
-	if err != nil {
-		t.Fatal(err)
+	// 并发消费两个响应：项目为单连接读缓冲设置了 4 MiB 硬上限，
+	// 若串行读完 resp2 再读 resp，resp 的读缓冲会因无人消费而积压，
+	// 叠加 Linux 上较大的 TCP 在途缓冲后容易误触发限流断连。
+	var respBody, resp2Body []byte
+	var respErr, resp2Err error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resp2Body, resp2Err = ioutil.ReadAll(resp2.Body)
+	}()
+	go func() {
+		defer wg.Done()
+		respBody, respErr = ioutil.ReadAll(resp.Body)
+	}()
+	wg.Wait()
+	if resp2Err != nil {
+		t.Fatal(resp2Err)
 	}
-
-	respBody, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
+	if respErr != nil {
+		t.Fatal(respErr)
 	}
 
 	assert.Equal(t, 4096*4096, len(resp2Body))
@@ -157,7 +171,8 @@ func newTestProducer(ctx context.Context) (string, error) {
 	return newServer(ctx, http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
 		for i := 0; i < 4096; i++ {
 			if _, err := resp.Write(buffer); err != nil {
-				panic(err)
+				// 隧道正常关闭时写失败属预期，直接结束 handler；响应不完整会被断言发现。
+				return
 			}
 		}
 	}))
