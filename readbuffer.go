@@ -51,7 +51,8 @@ func (r *readBuffer) SetDeadline(deadline time.Time) {
 }
 
 func (r *readBuffer) Offer(reader io.Reader) error {
-	var shouldPause bool
+	var wasPaused bool
+	var pauseOrdered bool
 	var offerErr error
 	func() {
 		r.cond.L.Lock()
@@ -92,15 +93,18 @@ func (r *readBuffer) Offer(reader io.Reader) error {
 		if n > 0 {
 			r.cond.Broadcast()
 		}
-		shouldPause = r.buf.Len() > MaxBuffer
+		if r.buf.Len() > MaxBuffer {
+			// 在 r.cond.L 内固定 Pause 的顺序，但把实际消息发送留到锁外，
+			// 避免 Pause 写回调访问 readBuffer 时与 r.cond.L 死锁。
+			wasPaused, pauseOrdered = r.backPressure.beginPause(), true
+		}
 	}()
-	if offerErr != nil {
-		return offerErr
+	if pauseOrdered {
+		if err := r.backPressure.endPause(wasPaused); err != nil && offerErr == nil {
+			offerErr = err
+		}
 	}
-	if shouldPause {
-		return r.backPressure.Pause()
-	}
-	return nil
+	return offerErr
 }
 
 func (r *readBuffer) Read(b []byte) (int, error) {
@@ -119,10 +123,15 @@ func (r *readBuffer) Read(b []byte) (int, error) {
 			}
 			r.readCount += int64(n)
 			r.cond.Broadcast()
-			shouldResume := r.buf.Len() < MaxBuffer/8
+			var wasPaused bool
+			var resumeOrdered bool
+			if r.buf.Len() < MaxBuffer/8 {
+				// 与 Offer 的 Pause 共用 r.cond.L 固定顺序，保证 Pause/Resume 消息不反序。
+				wasPaused, resumeOrdered = r.backPressure.beginResume(), true
+			}
 			r.cond.L.Unlock()
-			if shouldResume {
-				if err := r.backPressure.Resume(); err != nil {
+			if resumeOrdered {
+				if err := r.backPressure.endResume(wasPaused); err != nil {
 					return n, err
 				}
 			}

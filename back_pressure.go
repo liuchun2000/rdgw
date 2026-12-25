@@ -7,10 +7,13 @@ import (
 )
 
 type backPressure struct {
-	cond   sync.Cond
-	c      *connection
-	paused bool
-	closed bool
+	cond sync.Cond
+	c    *connection
+	// paused 表示写端是否暂停；sentPause 表示本地读缓冲是否已向对端发出未配对的 Pause。
+	paused    bool
+	closed    bool
+	ctrlMu    sync.Mutex
+	sentPause bool
 }
 
 func newBackPressure(c *connection) *backPressure {
@@ -21,6 +24,52 @@ func newBackPressure(c *connection) *backPressure {
 		c:      c,
 		paused: false,
 	}
+}
+
+// beginPause 在调用方持有 readBuffer.cond.L 时执行，用 ctrlMu 固定 Pause 的相对顺序；
+// 实际消息发送由 endPause 在 readBuffer 锁外完成，避免与 readBuffer 回调互相等待。
+func (b *backPressure) beginPause() bool {
+	b.ctrlMu.Lock()
+	wasPaused := b.sentPause
+	b.sentPause = true
+	return wasPaused
+}
+
+func (b *backPressure) endPause(wasPaused bool) error {
+	defer b.ctrlMu.Unlock()
+	if wasPaused {
+		return nil
+	}
+	if err := b.c.Pause(); err != nil {
+		return fmt.Errorf("pause connection: %w", err)
+	}
+	b.cond.L.Lock()
+	b.paused = true
+	b.cond.L.Unlock()
+	return nil
+}
+
+// beginResume 与 beginPause 配对，同样在 readBuffer.cond.L 内固定顺序。
+func (b *backPressure) beginResume() bool {
+	b.ctrlMu.Lock()
+	wasPaused := b.sentPause
+	b.sentPause = false
+	return wasPaused
+}
+
+func (b *backPressure) endResume(wasPaused bool) error {
+	defer b.ctrlMu.Unlock()
+	if !wasPaused {
+		return nil
+	}
+	if err := b.c.Resume(); err != nil {
+		return fmt.Errorf("resume connection: %w", err)
+	}
+	b.cond.L.Lock()
+	b.paused = false
+	b.cond.Broadcast()
+	b.cond.L.Unlock()
+	return nil
 }
 
 func (b *backPressure) OnPause() {
