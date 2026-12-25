@@ -184,8 +184,13 @@ func (s *Session) hasSessionKey(clientKey string) bool {
 
 func (s *Session) startPings(rootCtx context.Context) {
 	ctx, cancel := context.WithCancel(rootCtx)
+	// 同步上游 PR #265：Serve 与 Close 可由不同 goroutine 并发进入，
+	// pingCancel 的写入和 pingWait.Add(1) 需在锁内完成，
+	// 确保 stopPings 观察到非 nil cancel 时 Add 已经生效。
+	s.Lock()
 	s.pingCancel = cancel
 	s.pingWait.Add(1)
+	s.Unlock()
 
 	go func() {
 		defer s.pingWait.Done()
@@ -224,11 +229,18 @@ func (s *Session) sendPing() error {
 }
 
 func (s *Session) stopPings() {
-	if s.pingCancel == nil {
+	// 同步上游 PR #265：在锁内取出并清空 pingCancel，避免与 startPings 并发读写；
+	// 释放锁后再 cancel 与 Wait，因为 ping goroutine 的回调（如 sendSyncConnections）
+	// 也会获取 Session 锁，持锁等待会导致死锁。
+	s.Lock()
+	cancel := s.pingCancel
+	s.pingCancel = nil
+	s.Unlock()
+	if cancel == nil {
 		return
 	}
 
-	s.pingCancel()
+	cancel()
 	s.pingWait.Wait()
 }
 
