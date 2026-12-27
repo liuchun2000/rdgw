@@ -443,9 +443,10 @@ connection policy. Pass `nil` to use the default `net.Dialer` behavior via
 
 `Server.HasSession(clientKey)` reports whether a client session is currently
 available. `Server.ListClients()` returns the currently known client keys,
-including clients learned through peering. `Session.Dial(ctx, proto, address)`
-opens a tunneled connection from an existing session and returns a
-`net.Conn`.
+including clients learned through peering. `Server.Disconnect(clientKey)`
+closes that client's active local sessions so it can reconnect.
+`Session.Dial(ctx, proto, address)` opens a tunneled connection from an
+existing session and returns a `net.Conn`.
 
 The server-side `Server.ClientConnectAuthorizer` controls Connect requests
 initiated by the client. It is deliberately unset by `New`, which means such

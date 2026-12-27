@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 
@@ -185,12 +186,24 @@ func (sm *sessionManager) listClients() []string {
 	return clients
 }
 
+// disconnect 复制目标 client 的会话列表后在锁外关闭底层连接，
+// 避免慢 Close 阻塞 sessionManager；对应上游 PR #278。
+func (sm *sessionManager) disconnect(clientKey string) {
+	sm.Lock()
+	sessions := append([]*Session(nil), sm.clients[clientKey]...)
+	sm.Unlock()
+
+	for _, session := range sessions {
+		session.conn.Close()
+	}
+}
+
 func (sm *sessionManager) getDialer(clientKey string) (Dialer, error) {
 	sm.Lock()
 	localSessions := append([]*Session(nil), sm.clients[clientKey]...)
 	if len(localSessions) > 0 {
 		sm.Unlock()
-		return fallbackDialer(localSessions, ""), nil
+		return fallbackDialer(preferredFirst(localSessions), ""), nil
 	}
 
 	var peerSessions []*Session
@@ -207,6 +220,57 @@ func (sm *sessionManager) getDialer(clientKey string) (Dialer, error) {
 	}
 
 	return nil, fmt.Errorf("%w for client %s", ErrNoSession, clientKey)
+}
+
+// preferredFirst 返回把首选 session 放到最前的副本，其余 session 保持原顺序作为回退。
+// 本地 fallbackDialer 会依次尝试多个 session，这样既保留失败回退能力，
+// 又让新拨号优先落到仍在响应心跳的替代会话上。
+func preferredFirst(sessions []*Session) []*Session {
+	preferred := preferResponsiveSession(sessions)
+	if len(sessions) <= 1 || preferred == sessions[0] {
+		return sessions
+	}
+	ordered := make([]*Session, 0, len(sessions))
+	ordered = append(ordered, preferred)
+	for _, session := range sessions {
+		if session != preferred {
+			ordered = append(ordered, session)
+		}
+	}
+	return ordered
+}
+
+// preferResponsiveSession 沿用“最旧会话优先”的习惯，直到它连续两个心跳周期
+// 没有收到 ping/pong；此后若存在心跳仍新鲜的替代会话，则优先使用替代会话，
+// 避免半开旧 WebSocket 在等待读超时期间持续让新请求卡住（同步上游 PR #345）。
+func preferResponsiveSession(sessions []*Session) *Session {
+	oldest := sessions[0]
+	if len(sessions) == 1 {
+		return oldest
+	}
+
+	conn, ok := oldest.conn.(*wsWrapper)
+	if !ok {
+		return oldest
+	}
+	lastSeen := conn.connectedAt
+	if heartbeat := conn.lastHeartbeat.Load(); heartbeat != nil {
+		lastSeen = *heartbeat
+	}
+
+	cutoff := time.Now().Add(-2 * PingWriteInterval)
+	if !lastSeen.Before(cutoff) {
+		return oldest
+	}
+
+	for _, session := range sessions[1:] {
+		if alternative, ok := session.conn.(*wsWrapper); ok {
+			if heartbeat := alternative.lastHeartbeat.Load(); heartbeat != nil && !heartbeat.Before(cutoff) {
+				return session
+			}
+		}
+	}
+	return oldest
 }
 
 func fallbackDialer(sessions []*Session, prefix string) Dialer {

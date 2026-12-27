@@ -102,7 +102,10 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		Error:            s.errorWriter,
 	}
 
-	wsConn, err := upgrader.Upgrade(rw, req, nil)
+	clientVersion := protocolVersionFromHeader(req.Header)
+	responseHeader := withProtocolVersion(nil, negotiateProtocolVersion(serverProtocolVersion, clientVersion))
+
+	wsConn, err := upgrader.Upgrade(rw, req, responseHeader)
 	if err != nil {
 		// Upgrader.Error 已经负责写入失败响应；这里只记录错误，避免重复写响应。
 		logrus.WithError(errors.Wrapf(err, "Error during upgrade for host [%v]", clientKey)).Warn("websocket upgrade failed")
@@ -122,6 +125,12 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 func (s *Server) ListClients() []string {
 	return s.sessions.listClients()
+}
+
+// Disconnect 关闭指定 client 当前所有本地 WebSocket 会话，触发客户端重连；
+// 对应上游 PR #278，会话清理与通知由既有 Serve 退出路径完成。
+func (s *Server) Disconnect(clientKey string) {
+	s.sessions.disconnect(clientKey)
 }
 
 func (s *Server) auth(req *http.Request) (clientKey string, authed, peer bool, err error) {
