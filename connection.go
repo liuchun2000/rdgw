@@ -36,6 +36,7 @@ func newConnection(connID int64, session *Session, proto, address string) *conne
 	c.backPressure = newBackPressure(c)
 	c.buffer = newReadBuffer(connID, c.backPressure)
 	metrics.IncSMTotalAddConnectionsForWS(session.clientKey, proto, address)
+	metrics.IncSMActiveConnections(session.clientKey, proto, address)
 	return c
 }
 
@@ -53,6 +54,7 @@ func (c *connection) doTunnelClose(err error) {
 	}
 
 	metrics.IncSMTotalRemoveConnectionsForWS(c.session.clientKey, c.addr.Network(), c.addr.String())
+	metrics.DecSMActiveConnections(c.session.clientKey, c.addr.Network(), c.addr.String())
 	if err == nil {
 		err = io.ErrClosedPipe
 	}
@@ -118,6 +120,25 @@ func (c *connection) OnPause() {
 
 func (c *connection) OnResume() {
 	c.backPressure.OnResume()
+}
+
+// CloseWrite informs the peer that this end will not send more data while the
+// reverse direction remains usable. It does not remove the connection.
+func (c *connection) CloseWrite() error {
+	if err := c.Err(); err != nil {
+		return err
+	}
+	msg := newCloseWrite(c.connID)
+	_, err := c.session.writeMessage(c.controlWriteDeadline(), msg)
+	if err != nil && c.session.conn != nil {
+		_ = c.session.conn.Close()
+	}
+	return err
+}
+
+// onCloseWrite is called when the peer half-closed its write side.
+func (c *connection) onCloseWrite() {
+	c.buffer.Close(io.EOF)
 }
 
 func (c *connection) Pause() error {

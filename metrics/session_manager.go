@@ -123,6 +123,19 @@ func MustRegister(registerer prometheus.Registerer) {
 	registerer.MustRegister(TotalAddPeerAttempt)
 	registerer.MustRegister(TotalPeerConnected)
 	registerer.MustRegister(TotalPeerDisConnected)
+
+	// Active state, proxy concurrency, latency, and result metrics
+	registerer.MustRegister(ActiveWebsocketSessions)
+	registerer.MustRegister(ActiveConnections)
+	registerer.MustRegister(ProxyHTTPActiveRequests)
+	registerer.MustRegister(ProxyHTTPLimit)
+	registerer.MustRegister(ProxyHTTPRequests)
+	registerer.MustRegister(ProxyHTTPRequestDuration)
+	registerer.MustRegister(ProxySOCKS5ActiveConnections)
+	registerer.MustRegister(ProxySOCKS5Limit)
+	registerer.MustRegister(ProxySOCKS5Connections)
+	registerer.MustRegister(ProxySOCKS5HandshakeDuration)
+	registerer.MustRegister(ProxySOCKS5SessionDuration)
 }
 
 func init() {

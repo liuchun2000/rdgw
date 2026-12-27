@@ -2,6 +2,7 @@ package rdgw
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -12,6 +13,9 @@ import (
 	"github.com/liuchun2000/rdgw/metrics"
 	"github.com/sirupsen/logrus"
 )
+
+// ErrNoSession 表示目标 client 当前没有可用的本地或 peer 会话。
+var ErrNoSession = errors.New("failed to find Session")
 
 type sessionListener interface {
 	sessionAdded(clientKey string, sessionKey int64) error
@@ -202,7 +206,7 @@ func (sm *sessionManager) getDialer(clientKey string) (Dialer, error) {
 		return fallbackDialer(peerSessions, clientKey), nil
 	}
 
-	return nil, fmt.Errorf("failed to find Session for client %s", clientKey)
+	return nil, fmt.Errorf("%w for client %s", ErrNoSession, clientKey)
 }
 
 func fallbackDialer(sessions []*Session, prefix string) Dialer {
@@ -219,7 +223,7 @@ func fallbackDialer(sessions []*Session, prefix string) Dialer {
 			}
 		}
 		if lastErr == nil {
-			return nil, fmt.Errorf("no session available")
+			return nil, ErrNoSession
 		}
 		return nil, lastErr
 	}
@@ -237,6 +241,7 @@ func (sm *sessionManager) add(clientKey string, conn *websocket.Conn, peer bool)
 		sm.clients[clientKey] = append(sm.clients[clientKey], session)
 	}
 	metrics.IncSMTotalAddWS(clientKey, peer)
+	metrics.IncSMActiveWS(clientKey, peer)
 
 	var overflow []*sessionNotificationQueue
 	for listener, queue := range sm.listeners {
@@ -266,6 +271,7 @@ func (sm *sessionManager) remove(s *Session) {
 					isPeer = true
 				}
 				metrics.IncSMTotalRemoveWS(s.clientKey, isPeer)
+				metrics.DecSMActiveWS(s.clientKey, isPeer)
 				continue
 			}
 			newSessions = append(newSessions, v)

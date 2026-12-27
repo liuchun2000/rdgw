@@ -435,18 +435,22 @@ func newProxy(server *rdgw.Server, req *http.Request, cfg proxyConfig) (*httputi
 	return proxy, nil
 }
 
-func proxyRequest(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cfg proxyConfig) {
+func proxyRequest(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cfg proxyConfig) string {
 	if !tryAcquire(cfg.httpLimit) {
 		http.Error(rw, "proxy busy", http.StatusServiceUnavailable)
-		return
+		return "limit_exceeded"
 	}
+	metrics.IncProxyHTTPActiveRequests()
+	defer metrics.DecProxyHTTPActiveRequests()
 	defer release(cfg.httpLimit)
 	proxy, err := newProxy(server, req, cfg)
 	if err != nil {
 		http.Error(rw, "invalid target", http.StatusBadRequest)
-		return
+		return "invalid_target"
 	}
-	proxy.ServeHTTP(rw, req)
+	recorder := &statusRecorder{ResponseWriter: rw}
+	proxy.ServeHTTP(recorder, req)
+	return httpOutcome(recorder.status)
 }
 
 func isWebSocketRequest(req *http.Request) bool {
@@ -466,18 +470,26 @@ func proxyAuthHandler(auth *authStore, next http.Handler) http.Handler {
 }
 
 func dispatch(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cfg proxyConfig) {
+	start := time.Now()
+	scheme := req.PathValue("scheme")
+	outcome := "unknown"
+	defer func() {
+		metrics.ObserveProxyHTTPRequest(scheme, outcome, time.Since(start))
+	}()
 	if cfg.proxyAuth != nil && !cfg.proxyAuth.authorizeProxyRequest(req) {
+		outcome = "auth_failed"
 		http.Error(rw, "proxy authentication required", http.StatusUnauthorized)
 		return
 	}
 	if isWebSocketRequest(req) {
 		if req.Method != http.MethodGet {
+			outcome = "method_not_allowed"
 			rw.Header().Set("Allow", http.MethodGet)
 			http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 	}
-	proxyRequest(server, rw, req, cfg)
+	outcome = proxyRequest(server, rw, req, cfg)
 }
 
 func main() {
@@ -617,6 +629,8 @@ func main() {
 	if idleTimeout < 0 || responseHeaderTimeout < 0 {
 		logrus.Fatal("timeouts must be non-negative")
 	}
+	metrics.SetProxyHTTPLimit(httpLimit)
+	metrics.SetProxySOCKS5Limit(socksLimit)
 	var httpLimitCh, socksLimitCh chan struct{}
 	if httpLimit > 0 {
 		httpLimitCh = make(chan struct{}, httpLimit)

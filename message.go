@@ -42,6 +42,9 @@ const maxConnectMessageBytes = 266
 var (
 	idCounter      int64
 	legacyDeadline = (15 * time.Second).Milliseconds()
+	// ErrCloseWrite 通过 Error 消息携带半关闭语义，旧版对端会将其视为普通
+	// 连接错误并只关闭当前连接，避免因未知消息类型断开整个会话。
+	ErrCloseWrite = errors.New("REMOTEDIALER_CLOSE_WRITE")
 )
 
 func init() {
@@ -81,6 +84,10 @@ func newPause(connID int64) *message {
 		connID:      connID,
 		messageType: Pause,
 	}
+}
+
+func newCloseWrite(connID int64) *message {
+	return newErrorMessage(connID, ErrCloseWrite)
 }
 
 func newResume(connID int64) *message {
@@ -200,9 +207,12 @@ func (m *message) Err() error {
 	}
 
 	str := string(bytes)
-	if str == "EOF" {
+	switch str {
+	case "EOF":
 		m.err = io.EOF
-	} else {
+	case ErrCloseWrite.Error():
+		m.err = ErrCloseWrite
+	default:
 		m.err = errors.New(str)
 	}
 	return m.err

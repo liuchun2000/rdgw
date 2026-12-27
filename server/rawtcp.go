@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/liuchun2000/rdgw"
+	"github.com/liuchun2000/rdgw/metrics"
 	"github.com/sirupsen/logrus"
 )
 
@@ -21,17 +22,35 @@ import (
 //   - target   从 SOCKS5 CONNECT 请求的 ADDR:PORT 拿
 //
 // 握手成功后，通过 server.Dialer(clientKey) 拨号，然后裸字节双向透传。
+// 透传阶段支持 TCP 半关闭：一侧 FIN 只关闭对端写方向，另一方向继续传输。
 func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *authStore) {
+	start := time.Now()
+	result := "handshake_error"
+	var handshakeDuration time.Duration
+	defer func() {
+		if handshakeDuration == 0 {
+			handshakeDuration = time.Since(start)
+		}
+		metrics.IncProxySOCKS5Connections(result)
+		metrics.ObserveProxySOCKS5Handshake(result, handshakeDuration)
+		if result == "success" {
+			metrics.ObserveProxySOCKS5Session(time.Since(start))
+		}
+	}()
 	defer c.Close()
 	if !tryAcquire(limit) {
+		result = "limit_exceeded"
 		_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
+	metrics.IncProxySOCKS5ActiveConnections()
+	defer metrics.DecProxySOCKS5ActiveConnections()
 	defer release(limit)
 
 	id := atomic.AddInt64(&counter, 1)
 
-	// 整条握手过程加个超时，防止恶意连接占着不放
+	// 整个握手与 CONNECT 阶段加个超时，防止恶意连接占着不放。
+	// 成功回 SOCKS5 响应后才清除，避免拨号/写响应阶段长期占用连接。
 	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 
 	// ---- 阶段 1：方法协商 ----
@@ -81,6 +100,7 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 	}
 	ulen := int(authHeader[1])
 	if ulen == 0 || ulen > 128 {
+		result = "auth_failed"
 		_, _ = c.Write([]byte{0x01, 0x01})
 		return
 	}
@@ -96,6 +116,7 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 	}
 	plen := int(plenBuf[0])
 	if plen > 128 {
+		result = "auth_failed"
 		_, _ = c.Write([]byte{0x01, 0x01})
 		return
 	}
@@ -108,6 +129,7 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 	clientKey := string(uname)
 	// 未配置 caller auth 时密码只要求非空；配置后密码必须是有效调用方 token
 	if len(passwd) == 0 || !containsClient(server, clientKey) || (auth != nil && !auth.authorizeProxyToken(string(passwd))) {
+		result = "auth_failed"
 		_, _ = c.Write([]byte{0x01, 0x01})
 		return
 	}
@@ -125,6 +147,7 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 		return
 	}
 	if reqHeader[0] != 0x05 || reqHeader[1] != 0x01 {
+		result = "protocol_error"
 		logrus.Errorf("[%03d] SOCKS5 BAD REQ: ver=%d cmd=%d", id, reqHeader[0], reqHeader[1])
 		// REP=0x07 (Command not supported)
 		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -152,6 +175,7 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 			return
 		}
 		if !validDomain(string(domain)) {
+			result = "protocol_error"
 			_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
@@ -164,6 +188,7 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 		}
 		host = net.IP(addr).String()
 	default:
+		result = "protocol_error"
 		logrus.Errorf("[%03d] SOCKS5 BAD ATYP: %d", id, reqHeader[3])
 		_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // Address type not supported
 		return
@@ -178,19 +203,17 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 
 	logrus.Infof("[%03d] SOCKS5 client=%s target=%s", id, clientKey, targetAddr)
 
-	// 握手完成，取消 deadline；后续透传不设总超时（由双方自行控制）
-	_ = c.SetDeadline(time.Time{})
-
 	// ---- 阶段 4：通过隧道拨号 ----
+	// 握手 deadline 保留到拨号与 CONNECT 响应写完；只在连接建立后清除。
 	dialer := server.Dialer(clientKey)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	remoteConn, err := dialer(ctx, "tcp", targetAddr)
 	if err != nil {
+		result = "dial_failed"
 		logrus.Errorf("[%03d] SOCKS5 DIAL ERR %s: %v", id, targetAddr, err)
-		// REP=0x05 (Connection refused) —— 这里统一用 0x05 表示拨号失败
-		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_, _ = c.Write([]byte{0x05, socks5DialReply(err), 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	defer remoteConn.Close()
@@ -200,21 +223,62 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *au
 		logrus.Errorf("[%03d] SOCKS5 WRITE OK ERR: %v", id, err)
 		return
 	}
+	// 握手完成，取消 deadline；后续透传不设总超时（由双方自行控制）
+	_ = c.SetDeadline(time.Time{})
+	handshakeDuration = time.Since(start)
+	result = "success"
 
-	// ---- 阶段 5：裸字节双向透传 ----
-	done := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(remoteConn, c)
-		_ = remoteConn.Close()
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(c, remoteConn)
-		_ = c.Close()
-		done <- struct{}{}
-	}()
-	<-done
+	// ---- 阶段 5：裸字节双向透传（支持半关闭）----
+	relayConnections(c, remoteConn)
 	logrus.Infof("[%03d] SOCKS5 CLOSED client=%s target=%s", id, clientKey, targetAddr)
+}
+
+// relayConnections 在 SOCKS5 客户端和隧道连接之间双向转发。
+// 任一方向 EOF 时只关闭对端写方向，等待另一方向完成；出错时关闭双向。
+func relayConnections(clientConn, remoteConn net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	copyDir := func(dst, src net.Conn) {
+		defer wg.Done()
+		if _, err := io.Copy(dst, src); err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
+		if err := closeWriteConn(dst); err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+		}
+	}
+	go copyDir(remoteConn, clientConn)
+	go copyDir(clientConn, remoteConn)
+	wg.Wait()
+}
+
+func closeWriteConn(conn net.Conn) error {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return conn.Close()
+}
+
+// socks5DialReply 将同步拨号错误映射为 SOCKS5 REP。
+// 目标侧异步失败仍会先回 0x00，只能在后续读写中感知。
+func socks5DialReply(err error) byte {
+	if err == nil {
+		return 0x00
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return 0x06 // TTL expired / timeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return 0x06
+	}
+	if errors.Is(err, rdgw.ErrNoSession) {
+		return 0x04 // Host unreachable: client is offline
+	}
+	return 0x05 // Connection refused / generic dial failure
 }
 
 func tryAcquire(limit chan struct{}) bool {

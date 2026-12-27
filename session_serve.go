@@ -36,7 +36,12 @@ func (s *Session) serveMessage(ctx context.Context, reader io.Reader) error {
 	case Resume:
 		s.resumeConnection(message.connID)
 	case Error:
-		s.closeConnection(message.connID, message.Err())
+		err := message.Err()
+		if errors.Is(err, ErrCloseWrite) {
+			s.closeWriteConnection(message.connID)
+			return nil
+		}
+		s.closeConnection(message.connID, err)
 	default:
 		return fmt.Errorf("unknown message type %d", message.messageType)
 	}
@@ -139,5 +144,13 @@ func (s *Session) pauseConnection(connID int64) {
 func (s *Session) resumeConnection(connID int64) {
 	if conn := s.getConnection(connID); conn != nil {
 		conn.OnResume()
+	}
+}
+
+// closeWriteConnection marks the connection's read side as EOF without closing
+// its write side, implementing a tunneled TCP half-close.
+func (s *Session) closeWriteConnection(connID int64) {
+	if conn := s.getConnection(connID); conn != nil {
+		conn.onCloseWrite()
 	}
 }
