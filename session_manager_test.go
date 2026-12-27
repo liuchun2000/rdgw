@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -133,6 +134,104 @@ func TestSessionManagerNotificationQueueOverflowClosesListener(t *testing.T) {
 	case <-listener.closed:
 	case <-time.After(time.Second):
 		t.Fatal("listener was not closed after notification queue overflow")
+	}
+}
+
+type closeTrackingWSConn struct {
+	fakeWSConn
+	closed atomic.Int32
+}
+
+func (c *closeTrackingWSConn) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+// 移植上游 PR #278：Disconnect 只关闭目标 client 的全部会话，且不影响其他 client。
+func TestServerDisconnectClosesOnlyTargetClientSessions(t *testing.T) {
+	server := New(nil, DefaultErrorWriter)
+	targetFirst := &closeTrackingWSConn{}
+	targetSecond := &closeTrackingWSConn{}
+	other := &closeTrackingWSConn{}
+
+	server.sessions.Lock()
+	server.sessions.clients["target"] = []*Session{
+		newSession(1, "target", targetFirst),
+		newSession(2, "target", targetSecond),
+	}
+	server.sessions.clients["other"] = []*Session{newSession(3, "other", other)}
+	server.sessions.Unlock()
+
+	server.Disconnect("target")
+
+	if got := targetFirst.closed.Load(); got != 1 {
+		t.Fatalf("first target session closed %d times, want 1", got)
+	}
+	if got := targetSecond.closed.Load(); got != 1 {
+		t.Fatalf("second target session closed %d times, want 1", got)
+	}
+	if got := other.closed.Load(); got != 0 {
+		t.Fatalf("other client session closed %d times, want 0", got)
+	}
+
+	// 关闭不存在的 client 应为 no-op。
+	server.Disconnect("missing")
+}
+
+// 移植上游 PR #345：只有最旧会话心跳过期且存在心跳新鲜的替代会话时才切换。
+func TestPreferResponsiveSession(t *testing.T) {
+	now := time.Now()
+	oldSocket := &wsWrapper{connectedAt: now.Add(-time.Minute)}
+	oldest := &Session{conn: oldSocket}
+	newSocket := &wsWrapper{connectedAt: now}
+	replacement := &Session{conn: newSocket}
+	sessions := []*Session{oldest, replacement}
+
+	if got := preferResponsiveSession(sessions[:1]); got != oldest {
+		t.Fatalf("single session = %p, want oldest %p", got, oldest)
+	}
+	if got := preferResponsiveSession(sessions); got != oldest {
+		t.Fatalf("session without heartbeat = %p, want oldest %p (registration alone does not prove activity)", got, oldest)
+	}
+
+	newSocket.lastHeartbeat.Store(&now)
+	if got := preferResponsiveSession(sessions); got != replacement {
+		t.Fatalf("stale oldest with healthy replacement = %p, want replacement %p", got, replacement)
+	}
+
+	fresh := now.Add(-time.Second)
+	oldSocket.lastHeartbeat.Store(&fresh)
+	if got := preferResponsiveSession(sessions); got != oldest {
+		t.Fatalf("responsive oldest = %p, want oldest %p", got, oldest)
+	}
+
+	expired := now.Add(-time.Minute)
+	oldSocket.lastHeartbeat.Store(&expired)
+	newSocket.lastHeartbeat.Store(&expired)
+	if got := preferResponsiveSession(sessions); got != oldest {
+		t.Fatalf("equally stale sessions = %p, want oldest %p", got, oldest)
+	}
+}
+
+// 本地 fallbackDialer 依赖顺序：首选会话排在最前，其余会话仍可作为回退。
+func TestPreferredFirstKeepsFallbackOrder(t *testing.T) {
+	now := time.Now()
+	staleSocket := &wsWrapper{connectedAt: now.Add(-time.Minute)}
+	oldest := &Session{conn: staleSocket}
+	healthySocket := &wsWrapper{connectedAt: now}
+	healthy := &Session{conn: healthySocket}
+	third := &Session{conn: &wsWrapper{connectedAt: now}}
+	healthySocket.lastHeartbeat.Store(&now)
+
+	ordered := preferredFirst([]*Session{oldest, healthy, third})
+	want := []*Session{healthy, oldest, third}
+	if len(ordered) != len(want) {
+		t.Fatalf("ordered length = %d, want %d", len(ordered), len(want))
+	}
+	for i := range want {
+		if ordered[i] != want[i] {
+			t.Fatalf("ordered[%d] = %p, want %p", i, ordered[i], want[i])
+		}
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -14,12 +15,18 @@ type wsWrapper struct {
 	writeMu chan struct{}
 	// conn is the underlying websocket connection
 	conn *websocket.Conn
+	// connectedAt 记录建连时间，作为尚未收到心跳时的会话活跃基线。
+	connectedAt time.Time
+	// lastHeartbeat 保存最近一次 ping/pong 时间，供会话选择判断旧连接是否仍响应；
+	// 使用原子指针避免在读循环回调与 Dialer 选择路径之间加锁。
+	lastHeartbeat atomic.Pointer[time.Time]
 }
 
 func newWSConn(conn *websocket.Conn) *wsWrapper {
 	w := &wsWrapper{
-		conn:    conn,
-		writeMu: make(chan struct{}, 1),
+		conn:        conn,
+		writeMu:     make(chan struct{}, 1),
+		connectedAt: time.Now(),
 	}
 	w.writeMu <- struct{}{}
 	conn.SetReadLimit(maxBufferLimit)
@@ -92,7 +99,7 @@ func (w *wsWrapper) setupDeadline() {
 	// 与 WriteMessage 并发调用会触发数据竞争；写 deadline 统一由 WriteMessage
 	// 在持 writeMu 时设置，控制帧 handler 只延长读 deadline，
 	// 同时避免 pong handler 在读循环中等待写锁而阻塞心跳。
-	w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
+	w.conn.SetReadDeadline(w.connectedAt.Add(PingWaitDuration))
 	w.conn.SetPingHandler(func(string) error {
 		deadline := time.Now().Add(PingWaitDuration)
 		if err := w.acquireWrite(deadline); err != nil {
@@ -103,10 +110,22 @@ func (w *wsWrapper) setupDeadline() {
 		if err != nil {
 			return err
 		}
-		return w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
+		return w.recordHeartbeat()
 	})
 	w.conn.SetPongHandler(func(string) error {
-		return w.conn.SetReadDeadline(time.Now().Add(PingWaitDuration))
+		return w.recordHeartbeat()
 	})
 
+}
+
+// recordHeartbeat 延长读 deadline 并记录最近心跳时间（同步上游 PR #345）。
+// 与上游实现不同，这里不调用 SetWriteDeadline：本地写 deadline 由 WriteMessage
+// 持 writeMu 统一设置（#368），在读回调里设置会重新引入数据竞争。
+func (w *wsWrapper) recordHeartbeat() error {
+	now := time.Now()
+	if err := w.conn.SetReadDeadline(now.Add(PingWaitDuration)); err != nil {
+		return err
+	}
+	w.lastHeartbeat.Store(&now)
+	return nil
 }

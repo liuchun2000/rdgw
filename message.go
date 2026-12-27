@@ -35,6 +35,9 @@ const (
 	// SyncConnections is a message type used to communicate active connection IDs.
 	// The receiver can consider any ID not present in this message as stale and free any associated resource.
 	SyncConnections
+	// SyncConnectionsTop 是带最新已接收连接 ID 的 SyncConnections 消息（同步上游 PR #361）：
+	// 接收方不得把 ID 大于 top 的连接视为陈旧，避免关闭发送方尚未收到 Connect 的新连接。
+	SyncConnectionsTop
 )
 
 const maxConnectMessageBytes = 266
@@ -267,6 +270,8 @@ func (m *message) String() string {
 		return fmt.Sprintf("%d RESUME       [%d]", m.id, m.connID)
 	case SyncConnections:
 		return fmt.Sprintf("%d SYNCCONNS    [%d]", m.id, m.connID)
+	case SyncConnectionsTop:
+		return fmt.Sprintf("%d SYNCCONNSTOP [%d]", m.id, m.connID)
 	}
 	return fmt.Sprintf("%d UNKNOWN[%d]: %d", m.id, m.connID, m.messageType)
 }

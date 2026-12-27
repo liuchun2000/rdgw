@@ -31,6 +31,14 @@ type Session struct {
 	pingWait         sync.WaitGroup
 	dialer           Dialer
 	client           bool
+	// maxSeenConnID 记录客户端侧已收到的最大连接 ID，用于 SyncConnectionsTop（同步上游 PR #361）。
+	maxSeenConnID int64
+	// protocolVersion 为握手协商后的协议版本，决定同步消息使用旧版还是带 top 的新格式。
+	protocolVersion int
+	// connectLock 保证 Connect 消息的写出顺序与递增的连接 ID 一致，满足 SyncConnectionsTop 前提。
+	connectLock sync.Mutex
+	// syncLock 保证同步快照与连接关闭消息的先后顺序：发送同步消息期间不允许先写出关闭。
+	syncLock sync.RWMutex
 }
 
 // Use this defined type so we can share context between remotedialer and its clients
@@ -90,6 +98,9 @@ func (s *Session) addConnection(connID int64, conn *connection) {
 	defer s.Unlock()
 
 	s.conns[connID] = conn
+	if s.client && connID > s.maxSeenConnID {
+		s.maxSeenConnID = connID
+	}
 	if PrintTunnelData {
 		logrus.Debugf("CONNECTIONS %d %d", s.sessionKey, len(s.conns))
 	}
@@ -123,8 +134,9 @@ func (s *Session) getConnection(connID int64) *connection {
 	return s.conns[connID]
 }
 
-// activeConnectionIDs returns an ordered list of IDs for the currently active connections
-func (s *Session) activeConnectionIDs() []int64 {
+// activeConnectionIDs returns an ordered list of IDs for the currently active connections,
+// and the highest connection ID ever received (used by SyncConnectionsTop)
+func (s *Session) activeConnectionIDs() ([]int64, int64) {
 	s.RLock()
 	defer s.RUnlock()
 
@@ -133,7 +145,7 @@ func (s *Session) activeConnectionIDs() []int64 {
 		res = append(res, id)
 	}
 	sort.Slice(res, func(i, j int) bool { return res[i] < res[j] })
-	return res
+	return res, s.maxSeenConnID
 }
 
 // addSessionKey registers a new session key for a given client key
@@ -315,12 +327,16 @@ func (s *Session) serverConnectContext(ctx context.Context, proto, address strin
 }
 
 func (s *Session) serverConnect(deadline time.Time, proto, address string) (net.Conn, error) {
+	// Connect 消息必须按连接 ID 递增顺序写出，否则客户端看到的 maxSeenConnID 会漏掉先分配但后写出的连接。
+	// 注意：持锁期间包含一次可能阻塞的 writeMessage，慢写会顺延同会话后续新连接（同上游 PR #361）。
+	s.connectLock.Lock()
 	connID := atomic.AddInt64(&s.nextConnID, 1)
 	conn := newConnection(connID, s, proto, address)
 
 	s.addConnection(connID, conn)
 
 	_, err := s.writeMessage(deadline, newConnect(connID, proto, address))
+	s.connectLock.Unlock()
 	if err != nil {
 		s.closeConnection(connID, err)
 		return nil, err

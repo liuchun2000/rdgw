@@ -28,7 +28,9 @@ func (s *Session) serveMessage(ctx context.Context, reader io.Reader) error {
 	case RemoveClient:
 		return s.removeRemoteClient(message.address)
 	case SyncConnections:
-		return s.syncConnections(message.body)
+		return s.syncConnections(message.body, false)
+	case SyncConnectionsTop:
+		return s.syncConnections(message.body, true)
 	case Data:
 		s.connectionData(message.connID, message.body)
 	case Pause:
@@ -97,23 +99,34 @@ func (s *Session) removeRemoteClient(address string) error {
 }
 
 // syncConnections closes any session connection that is not present in the IDs received from the client
-func (s *Session) syncConnections(r io.Reader) error {
+func (s *Session) syncConnections(r io.Reader, withTop bool) error {
 	payload, err := io.ReadAll(r)
 	if err != nil {
 		return fmt.Errorf("reading message body: %w", err)
 	}
-	clientActiveConnections, err := decodeConnectionIDs(payload)
+
+	var clientActiveConnections []int64
+	top := syncTopUnknown
+	if withTop {
+		clientActiveConnections, top, err = decodeConnectionIDsWithTop(payload)
+	} else {
+		clientActiveConnections, err = decodeConnectionIDs(payload)
+	}
 	if err != nil {
 		return fmt.Errorf("decoding sync connections payload: %w", err)
 	}
 
-	s.compareAndCloseStaleConnections(clientActiveConnections)
+	s.compareAndCloseStaleConnections(clientActiveConnections, top)
 	return nil
 }
 
 // closeConnection removes a connection for a given ID from the session, sending an error message to communicate the closing to the other end.
 // If an error is not provided, io.EOF will be used instead.
 func (s *Session) closeConnection(connID int64, err error) {
+	// 防止在 SyncConnections 快照写出前先发出连接关闭消息，导致对端同步列表与本地关闭乱序（PR #361）。
+	s.syncLock.RLock()
+	defer s.syncLock.RUnlock()
+
 	if conn := s.removeConnection(connID); conn != nil {
 		conn.tunnelClose(err)
 	}

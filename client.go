@@ -94,7 +94,7 @@ func ConnectToProxyWithDialer(rootCtx context.Context, proxyURL string, headers 
 	if dialer == nil {
 		dialer = &websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: HandshakeTimeOut}
 	}
-	ws, resp, err := dialer.DialContext(rootCtx, proxyURL, headers)
+	ws, resp, err := dialer.DialContext(rootCtx, proxyURL, withProtocolVersion(headers, clientProtocolVersion))
 	if err != nil {
 		if resp == nil {
 			if !errors.Is(err, context.Canceled) {
@@ -119,6 +119,8 @@ func ConnectToProxyWithDialer(rootCtx context.Context, proxyURL string, headers 
 	ctx = context.WithValue(ctx, ContextKeyCaller, fmt.Sprintf("ConnectToProxy: url: %s", proxyURL))
 
 	session := NewClientSessionWithDialer(auth, ws, localDialer)
+	// 根据服务端握手响应协商协议版本；旧版服务端不返回版本头，按 legacy 处理（PR #361）。
+	session.protocolVersion = negotiateProtocolVersion(clientProtocolVersion, protocolVersionFromHeader(resp.Header))
 	defer session.Close()
 
 	if onConnect != nil {
