@@ -31,16 +31,22 @@ import (
 
 var counter int64
 
+// proxyTokenHeader 是调用方访问 /client/... 代理入口时携带的 token 请求头。
+// 使用独立头而不是 Authorization，避免与上游业务鉴权头冲突；转发前会被剥离。
+const proxyTokenHeader = "X-Proxy-Token"
+
 type authStore struct {
-	mu         sync.RWMutex
-	snapshot   authSnapshot
-	authFile   string
-	originFile string
+	mu            sync.RWMutex
+	snapshot      authSnapshot
+	authFile      string
+	originFile    string
+	proxyAuthFile string
 }
 
 type authSnapshot struct {
-	tokens  map[string][]string
-	origins map[string]struct{}
+	tokens      map[string][]string
+	origins     map[string]struct{}
+	proxyTokens []string
 }
 
 func (a *authStore) reload() error {
@@ -82,8 +88,29 @@ func (a *authStore) reload() error {
 			}
 		}
 	}
+	// 调用方 token 列表与 client token 分开存放，未配置该文件时入口保持兼容模式
+	var proxyTokens []string
+	if a.proxyAuthFile != "" {
+		data, err := os.ReadFile(a.proxyAuthFile)
+		if err != nil {
+			return err
+		}
+		var values []string
+		if err := json.Unmarshal(data, &values); err != nil {
+			return err
+		}
+		if len(values) == 0 {
+			return fmt.Errorf("proxy auth file contains no tokens")
+		}
+		for _, token := range values {
+			if token == "" {
+				return fmt.Errorf("empty proxy token")
+			}
+			proxyTokens = append(proxyTokens, token)
+		}
+	}
 	a.mu.Lock()
-	a.snapshot = authSnapshot{tokens: next, origins: origins}
+	a.snapshot = authSnapshot{tokens: next, origins: origins, proxyTokens: proxyTokens}
 	a.mu.Unlock()
 	return nil
 }
@@ -111,6 +138,33 @@ func (a *authStore) authorize(req *http.Request) (string, bool, error) {
 		return id, false, nil
 	}
 	return id, ok, nil
+}
+
+// authorizeProxyToken 校验调用方 token。
+// 未配置 -proxy-auth-file 时返回 true，保持仅依赖网络边界的兼容模式；
+// 已配置但快照为空（尚未加载或重载失败）时拒绝，避免配置失效时自动放开。
+func (a *authStore) authorizeProxyToken(token string) bool {
+	if a.proxyAuthFile == "" {
+		return true
+	}
+	a.mu.RLock()
+	snapshot := a.snapshot
+	a.mu.RUnlock()
+	if token == "" {
+		return false
+	}
+	ok := false
+	for _, candidate := range snapshot.proxyTokens {
+		if len(candidate) == len(token) && subtle.ConstantTimeCompare([]byte(candidate), []byte(token)) == 1 {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// authorizeProxyRequest 从 HTTP 请求头取出调用方 token 并校验。
+func (a *authStore) authorizeProxyRequest(req *http.Request) bool {
+	return a.authorizeProxyToken(req.Header.Get(proxyTokenHeader))
 }
 
 func normalizeTarget(scheme, rawHost string) (string, string, string, error) {
@@ -201,7 +255,7 @@ func validateListenAddress(address string) error {
 	return nil
 }
 
-// proxyConfig controls the example proxy's resource and upstream TLS policy.
+// proxyConfig controls the example proxy's resource, caller auth, and upstream TLS policy.
 type proxyConfig struct {
 	verify                bool
 	roots                 *x509.CertPool
@@ -210,6 +264,7 @@ type proxyConfig struct {
 	httpLimit             chan struct{}
 	socksLimit            chan struct{}
 	transports            *transportPool
+	proxyAuth             *authStore
 }
 
 type transportPool struct {
@@ -327,6 +382,8 @@ func applyRewrite(pr *httputil.ProxyRequest, target *url.URL, hostAuthority, pat
 		pr.Out.URL.RawPath = pathEscaped
 	}
 	pr.Out.Host = hostAuthority
+	// 调用方 token 只用于 proxy 入口鉴权，不能透传给任意上游目标
+	pr.Out.Header.Del(proxyTokenHeader)
 	pr.SetXForwarded()
 	proto := "http"
 	if targetScheme == "https" {
@@ -397,7 +454,22 @@ func isWebSocketRequest(req *http.Request) bool {
 		strings.Contains(strings.ToLower(req.Header.Get("Connection")), "upgrade")
 }
 
+// proxyAuthHandler 用调用方 token 保护代理监听上的附加端点（如 /metrics）。
+func proxyAuthHandler(auth *authStore, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if auth != nil && !auth.authorizeProxyRequest(req) {
+			http.Error(rw, "proxy authentication required", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(rw, req)
+	})
+}
+
 func dispatch(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cfg proxyConfig) {
+	if cfg.proxyAuth != nil && !cfg.proxyAuth.authorizeProxyRequest(req) {
+		http.Error(rw, "proxy authentication required", http.StatusUnauthorized)
+		return
+	}
 	if isWebSocketRequest(req) {
 		if req.Method != http.MethodGet {
 			rw.Header().Set("Allow", http.MethodGet)
@@ -423,10 +495,13 @@ func main() {
 		peerToken             string
 		peers                 string
 		clientAuthFile        string
+		proxyAuthFile         string
 		originFile            string
 		caFile                string
 		peerCAFile            string
 		verifyUpstream        bool
+		production            bool
+		allowInsecureListen   bool
 		debug                 bool
 	)
 	flag.StringVar(&addr, "listen", ":8123", "Listen address")
@@ -442,10 +517,13 @@ func main() {
 	flag.StringVar(&peerToken, "token", "", "Peer Token")
 	flag.StringVar(&peers, "peers", "", "Peers format id:token:url,id:token:url")
 	flag.StringVar(&clientAuthFile, "client-auth-file", "", "JSON client token file")
+	flag.StringVar(&proxyAuthFile, "proxy-auth-file", "", "JSON caller token list for /client and SOCKS5")
 	flag.StringVar(&originFile, "origin-allowlist-file", "", "JSON Origin allowlist file")
 	flag.StringVar(&caFile, "upstream-ca-file", "", "CA bundle for upstream HTTPS/WSS")
 	flag.StringVar(&peerCAFile, "peer-ca-file", "", "CA bundle for verifying peer WSS certificates")
-	flag.BoolVar(&verifyUpstream, "upstream-tls-verify", false, "Verify upstream HTTPS/WSS certificates")
+	flag.BoolVar(&verifyUpstream, "upstream-tls-verify", true, "Verify upstream HTTPS/WSS certificates (set =false only for self-signed upstreams)")
+	flag.BoolVar(&production, "production", false, "Enable strict production preflight: split mode, client/proxy auth files, upstream TLS verification, no debug")
+	flag.BoolVar(&allowInsecureListen, "allow-insecure-listen", false, "Acknowledge insecure non-loopback listener exposure (development only)")
 	flag.BoolVar(&debug, "debug", false, "Enable debug logging")
 	for _, name := range []string{"listen", "connect-listen", "proxy-listen", "listener-mode"} {
 		if countFlag(name) > 1 {
@@ -479,6 +557,31 @@ func main() {
 		}
 	}
 
+	startup := startupConfig{
+		production:          production,
+		allowInsecureListen: allowInsecureListen,
+		mode:                mode,
+		listenAddr:          addr,
+		connectAddr:         connectAddr,
+		proxyAddr:           proxyAddr,
+		socksAddr:           rawAddr,
+		clientAuthFile:      clientAuthFile,
+		proxyAuthFile:       proxyAuthFile,
+		upstreamCAFile:      caFile,
+		verifyUpstream:      verifyUpstream,
+		debug:               debug,
+	}
+	warnings, err := securityPreflight(startup)
+	if err != nil {
+		logrus.Fatalf("startup security preflight failed: %v", err)
+	}
+	for _, line := range startup.startupSummary() {
+		logrus.Info(line)
+	}
+	for _, warning := range warnings {
+		logrus.Warn(warning)
+	}
+
 	if debug {
 		logrus.SetLevel(logrus.DebugLevel)
 		// 提醒：-debug 会把隧道明文（含 Cookie/JWT）写入日志，禁止用于生产
@@ -486,13 +589,10 @@ func main() {
 		rdgw.PrintTunnelData = true
 	}
 
-	auth := &authStore{authFile: clientAuthFile, originFile: originFile}
-	if clientAuthFile == "" {
-		logrus.Warn("client auth disabled: no -client-auth-file configured")
-	}
-	if clientAuthFile != "" || originFile != "" {
+	auth := &authStore{authFile: clientAuthFile, originFile: originFile, proxyAuthFile: proxyAuthFile}
+	if clientAuthFile != "" || originFile != "" || proxyAuthFile != "" {
 		if err := auth.reload(); err != nil {
-			logrus.Fatalf("load client auth: %v", err)
+			logrus.Fatalf("load auth files: %v", err)
 		}
 	}
 	var roots *x509.CertPool
@@ -532,6 +632,7 @@ func main() {
 		httpLimit:             httpLimitCh,
 		socksLimit:            socksLimitCh,
 		transports:            &transportPool{transports: make(map[string]*http.Transport)},
+		proxyAuth:             auth,
 	}
 	handler := rdgw.New(auth.authorize, rdgw.DefaultErrorWriter)
 	handler.PeerToken = peerToken
@@ -555,7 +656,7 @@ func main() {
 	var socks *socks5Listener
 	if rawAddr != "" {
 		var err error
-		socks, err = startSocks5Listener(handler, rawAddr, proxyCfg.socksLimit)
+		socks, err = startSocks5Listener(handler, rawAddr, proxyCfg.socksLimit, auth)
 		if err != nil {
 			logrus.Fatalf("start socks5 listener failed: %v", err)
 		}
@@ -571,8 +672,10 @@ func main() {
 		handler.ServeHTTP(rw, req)
 	})
 	proxyRouter := http.NewServeMux()
+	// 配置 -proxy-auth-file 时 /metrics 与 /client 共用同一调用方 token 校验
+	metricsHandler := proxyAuthHandler(auth, promhttp.Handler())
 	proxyRouter.HandleFunc("/metrics", func(rw http.ResponseWriter, req *http.Request) {
-		promhttp.Handler().ServeHTTP(rw, req)
+		metricsHandler.ServeHTTP(rw, req)
 	})
 	clientHandler := func(rw http.ResponseWriter, req *http.Request) { dispatch(handler, rw, req, proxyCfg) }
 	proxyRouter.HandleFunc("/client/{id}/{scheme}/{host}", clientHandler)
@@ -580,7 +683,7 @@ func main() {
 	if mode == "single" {
 		// 单监听模式没有独立的内部代理端口，只能与 /connect 共用监听器。
 		connectRouter.HandleFunc("/metrics", func(rw http.ResponseWriter, req *http.Request) {
-			promhttp.Handler().ServeHTTP(rw, req)
+			metricsHandler.ServeHTTP(rw, req)
 		})
 		connectRouter.HandleFunc("/client/{id}/{scheme}/{host}", clientHandler)
 		connectRouter.HandleFunc("/client/{id}/{scheme}/{host}/{path...}", clientHandler)
@@ -609,7 +712,7 @@ func main() {
 	serveErrors := make(chan error, len(servers))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if clientAuthFile != "" || originFile != "" {
+	if clientAuthFile != "" || originFile != "" || proxyAuthFile != "" {
 		hup := make(chan os.Signal, 1)
 		signal.Notify(hup, syscall.SIGHUP)
 		defer signal.Stop(hup)

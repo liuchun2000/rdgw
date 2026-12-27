@@ -452,7 +452,7 @@ func TestE2ESOCKS5(t *testing.T) {
 	env := startE2EEnv(t, e2eOptions{})
 	waitForSession(t, env.tunnel, e2eClientID)
 
-	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", make(chan struct{}, 4))
+	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", make(chan struct{}, 4), nil)
 	if err != nil {
 		t.Fatalf("start socks5 listener: %v", err)
 	}
@@ -509,7 +509,7 @@ func TestE2ESOCKS5(t *testing.T) {
 	}
 
 	// 独立的单并发监听：已有一条活跃连接时，新连接须立即收到失败响应。
-	limitedLn, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", make(chan struct{}, 1))
+	limitedLn, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", make(chan struct{}, 1), nil)
 	if err != nil {
 		t.Fatalf("start limited socks5 listener: %v", err)
 	}
@@ -616,7 +616,7 @@ func (p *socks5Probe) authenticate(t *testing.T, user, pass string) []byte {
 func TestE2ESOCKS5ProtocolBoundary(t *testing.T) {
 	env := startE2EEnv(t, e2eOptions{})
 	waitForSession(t, env.tunnel, e2eClientID)
-	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil)
+	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func TestE2ECompatibilityNoAuthAndListenerClose(t *testing.T) {
 	}
 
 	env := startE2EEnv(t, e2eOptions{})
-	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil)
+	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,6 +762,134 @@ func TestE2ECompatibilityNoAuthAndListenerClose(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("SOCKS5 listener did not stop")
+	}
+}
+
+func TestE2EProxyCallerAuth(t *testing.T) {
+	proxyAuthPath := writeE2EJSON(t, "proxy-auth.json", `["caller-secret"]`)
+	store := &authStore{proxyAuthFile: proxyAuthPath}
+	if err := store.reload(); err != nil {
+		t.Fatal(err)
+	}
+	env := startE2EEnv(t, e2eOptions{proxy: proxyConfig{
+		proxyAuth:             store,
+		responseHeaderTimeout: 5 * time.Second,
+	}})
+	waitForSession(t, env.tunnel, e2eClientID)
+
+	upstream := httptest.NewServer(newE2EEchoHandler())
+	defer upstream.Close()
+	targetURL := env.proxyURL(e2eClientID, "http", authorityOf(upstream), "/caller-auth")
+	client := &http.Client{Timeout: 5 * time.Second}
+	requestWithToken := func(token string) (int, *e2eEchoRequest) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token != "" {
+			req.Header.Set(proxyTokenHeader, token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			return resp.StatusCode, nil
+		}
+		var got e2eEchoRequest
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, &got
+	}
+
+	// 缺少或错误的调用方 token 都返回 401。
+	if status, _ := requestWithToken(""); status != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", status)
+	}
+	if status, _ := requestWithToken("wrong"); status != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", status)
+	}
+
+	// 正确 token 放行，且 token 头不会透传到上游，Authorization 等业务头照常转发。
+	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(proxyTokenHeader, "caller-secret")
+	req.Header.Set("Authorization", "Basic dXNlcjpwYXNz")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("valid token status = %d, want 200", resp.StatusCode)
+	}
+	var got e2eEchoRequest
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got.Path != "/caller-auth" {
+		t.Fatalf("forwarded path = %q, want /caller-auth", got.Path)
+	}
+	if got.Header.Get(proxyTokenHeader) != "" {
+		t.Fatalf("caller token header leaked upstream: %+v", got.Header)
+	}
+	if got.Header.Get("Authorization") != "Basic dXNlcjpwYXNz" {
+		t.Fatalf("Authorization header not forwarded: %+v", got.Header)
+	}
+
+	// 热重载：新 token 生效、旧 token 失效；损坏文件保留旧快照。
+	if err := os.WriteFile(proxyAuthPath, []byte(`["caller-next"]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.reload(); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := requestWithToken("caller-secret"); status != http.StatusUnauthorized {
+		t.Fatalf("revoked token status = %d, want 401", status)
+	}
+	if status, _ := requestWithToken("caller-next"); status != http.StatusOK {
+		t.Fatalf("rotated token status = %d, want 200", status)
+	}
+	if err := os.WriteFile(proxyAuthPath, []byte(`not-json`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.reload(); err == nil {
+		t.Fatal("malformed proxy auth reload unexpectedly succeeded")
+	}
+	if status, _ := requestWithToken("caller-next"); status != http.StatusOK {
+		t.Fatalf("previous snapshot status = %d, want 200", status)
+	}
+
+	// SOCKS5 使用密码承载调用方 token：失效密码拒绝，当前 token 放行。
+	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	socksAddr := ln.ln.Addr().String()
+	if rep := rawSOCKS5AuthRep(t, socksAddr, e2eClientID, "caller-secret"); rep != 0x01 {
+		t.Fatalf("SOCKS5 revoked password auth reply = 0x%02x, want 0x01", rep)
+	}
+	echoAddr := startE2ETCPEcho(t)
+	conn, err := dialE2ESOCKS5(t, socksAddr, e2eClientID, "caller-next", echoAddr)
+	if err != nil {
+		t.Fatalf("dial socks5 with caller token: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("socks-auth")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len("socks-auth"))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "socks-auth" {
+		t.Fatalf("socks5 echo = %q, err = %v", buf, err)
 	}
 }
 
