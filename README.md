@@ -487,6 +487,19 @@ message, and echoes received bytes. `TARGET_HOST` defaults to
 `cattle-system` namespace; [`Dockerfile`](examples/fakek8s/Dockerfile) builds
 the image.
 
+### Java client examples
+
+The [Java examples](examples/java-rdgw/README.md) provide JDK 8-compatible
+adapters for Spring `RestTemplate`, Apache HttpClient 4, Hutool 5, and OkHttp 3.
+They share one URL rewrite implementation and include a self-contained local
+verification program:
+
+```shell
+cd examples/java-rdgw
+mvn test
+mvn compile exec:java -Dexec.mainClass=com.liuchun2000.rdgw.examples.SimpleExample
+```
+
 ### Current limitations
 
 - The example client currently requires `-token-file`; older client commands
