@@ -108,6 +108,14 @@ The `server/` and `client/` binaries are standalone examples for controlled
 testing and deployment experiments. The client must run on a host that can
 reach the target services. The server must be reachable by the client.
 
+### Tests
+
+`make test` runs the unit tests and end-to-end proxy matrix with `-race`. The
+end-to-end tests start a real tunnel server, tunnel client, proxy entry point,
+and local targets to verify HTTP/HTTPS/WS/WSS proxying, SOCKS5, authentication,
+timeouts, concurrency limits, and client reconnection. CI also runs
+`go vet ./...`.
+
 ### Compile
 
 ```shell
