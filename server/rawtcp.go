@@ -17,10 +17,11 @@ import (
 
 // handleSocks5 处理一条 SOCKS5 连接：
 //   - clientKey 从 SOCKS5 用户名（UNAME）拿
+//   - 配置 caller auth 时，密码（PASSWD）作为调用方 token 校验
 //   - target   从 SOCKS5 CONNECT 请求的 ADDR:PORT 拿
 //
 // 握手成功后，通过 server.Dialer(clientKey) 拨号，然后裸字节双向透传。
-func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}) {
+func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}, auth *authStore) {
 	defer c.Close()
 	if !tryAcquire(limit) {
 		_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
@@ -105,7 +106,8 @@ func handleSocks5(server *rdgw.Server, c net.Conn, limit chan struct{}) {
 	}
 
 	clientKey := string(uname)
-	if len(passwd) == 0 || !containsClient(server, clientKey) {
+	// 未配置 caller auth 时密码只要求非空；配置后密码必须是有效调用方 token
+	if len(passwd) == 0 || !containsClient(server, clientKey) || (auth != nil && !auth.authorizeProxyToken(string(passwd))) {
 		_, _ = c.Write([]byte{0x01, 0x01})
 		return
 	}
@@ -261,7 +263,7 @@ func containsClient(server *rdgw.Server, clientID string) bool {
 	return false
 }
 
-func startSocks5Listener(server *rdgw.Server, listenAddr string, limit chan struct{}) (*socks5Listener, error) {
+func startSocks5Listener(server *rdgw.Server, listenAddr string, limit chan struct{}, auth *authStore) (*socks5Listener, error) {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, err
@@ -278,7 +280,7 @@ func startSocks5Listener(server *rdgw.Server, listenAddr string, limit chan stru
 				}
 				return
 			}
-			go handleSocks5(server, conn, limit)
+			go handleSocks5(server, conn, limit, auth)
 		}
 	}()
 	return result, nil

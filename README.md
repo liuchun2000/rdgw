@@ -166,6 +166,32 @@ chmod 600 conf/foo.token
 chmod 600 conf/client-auth.json
 ```
 
+### Proxy caller authentication
+
+The optional `-proxy-auth-file` adds caller authentication to the proxy
+listeners. The file is a JSON array of caller tokens, separate from client
+tokens:
+
+```json
+["caller-token-current", "caller-token-next"]
+```
+
+When configured:
+
+- HTTP and WebSocket proxy requests to `/client/...` must send
+  `X-Proxy-Token: <token>`. Missing or invalid tokens receive `401
+  Unauthorized`. The header is removed before the request is forwarded to the
+  upstream target.
+- `/metrics` on the same listener requires the same `X-Proxy-Token` header.
+- SOCKS5 clients send the token as the password; the username remains the
+  client ID. SOCKS5 username/password fields are capped at 128 bytes, so keep
+  SOCKS5 caller tokens within that limit.
+
+When `-proxy-auth-file` is omitted, the entry points remain unauthenticated for
+compatibility. The file participates in the same `SIGHUP` atomic reload as
+`-client-auth-file` and `-origin-allowlist-file`; a failed reload keeps the
+previous snapshot.
+
 ### Library API notes
 
 `ConnectToProxyWithDialer` is the client entry point for supplying a custom
@@ -196,10 +222,12 @@ internal callers with firewall rules, security groups, or NetworkPolicy.
 Split mode requires both `-connect-listen` and `-proxy-listen` and forbids
 `-listen`; single mode uses `-listen` and forbids the split listener options.
 The SOCKS5 listener is disabled unless `-socks5-listen` is explicitly set.
-The `/client/...` HTTP proxy and SOCKS5 listener do not authenticate callers;
-any caller that can reach them can use a connected client's network access.
-Client tokens authenticate `/connect` sessions only. Protect these listeners
-with the network boundary rather than exposing them as public APIs.
+Client tokens authenticate `/connect` sessions only. By default the
+`/client/...` HTTP proxy, `/metrics` and the SOCKS5 listener do not authenticate
+callers; any caller that can reach them can use a connected client's network
+access. Configure `-proxy-auth-file` to require caller tokens (see Proxy caller
+authentication), and otherwise protect these listeners with the network
+boundary rather than exposing them as public APIs.
 
 ```shell
 ./server/server \
@@ -219,6 +247,27 @@ with the network boundary rather than exposing them as public APIs.
   -connect ws://172.168.0.126:8123/connect
 ```
 
+### Startup security preflight
+
+Before binding listeners the server checks listener exposure and security
+flags, logs every listener address with its exposure scope plus the active auth
+and upstream TLS settings, and refuses to start on unsafe combinations:
+
+- Any non-loopback listener without `-client-auth-file` fails startup.
+- Single mode on a non-loopback address fails startup because `/connect`,
+  `/client/...` and `/metrics` share one port.
+- Non-loopback proxy or SOCKS5 listeners without `-proxy-auth-file` log a
+  warning; strict production mode rejects them.
+- Disabling upstream TLS verification logs a warning, and `-upstream-ca-file`
+  is reported as ignored.
+
+`-allow-insecure-listen` explicitly acknowledges the two non-loopback risks
+above for development and testing. `-production` enables strict checks: it
+requires split mode, `-client-auth-file`, `-proxy-auth-file`, and upstream TLS
+verification, and rejects `-debug` and `-allow-insecure-listen`. Loopback-only
+single mode without client auth remains available for local testing and still
+logs a warning.
+
 ### Origin allowlist
 
 When browser requests send an `Origin` header to `/connect`, configure
@@ -234,9 +283,9 @@ including the example client, remain supported. Origin matching is exact and
 does not replace the client ID/token check.
 The WebSocket upgrader also keeps Gorilla's default same-origin check, so an
 allowlisted browser Origin may still need to match the server request Host.
-When either auth file is configured, changes to configured files can be
-reloaded together with `SIGHUP`; a failed reload leaves the previous snapshot
-active.
+When any auth file is configured (`-client-auth-file`, `-origin-allowlist-file`,
+or `-proxy-auth-file`), changes to configured files can be reloaded together
+with `SIGHUP`; a failed reload leaves the previous snapshot active.
 
 When Nginx or an Ingress terminates TLS, use its public WSS address for the
 client connection:
@@ -260,17 +309,23 @@ internal network boundary. Do not expose this port directly to the public
 Internet.
 
 `-listener-mode` defaults to `single`. Split mode requires both
-`-connect-listen` and `-proxy-listen` and forbids `-listen`.
+`-connect-listen` and `-proxy-listen` and forbids `-listen`. Binding single mode
+to a non-loopback address requires `-allow-insecure-listen`; `-production`
+requires split mode.
 
 ```shell
 ./server/server \
   -listener-mode single \
+  -allow-insecure-listen \
   -id first-server \
   -token peer-token \
   -client-auth-file ./conf/client-auth.json \
   -listen 172.168.0.126:8123 \
   -socks5-listen 172.168.0.126:2222
 ```
+
+`-allow-insecure-listen` only acknowledges the listener exposure; it does not
+disable client authentication or add caller authentication.
 
 ### HTTP, HTTPS, WebSocket, and WSS proxying
 
@@ -313,27 +368,28 @@ ws://172.168.0.126:8124/client/foo/ws/internal.example.com/socket
 wss://proxy.example.com/client/foo/wss/internal.example.com/socket
 ```
 
-For upstream HTTPS/WSS services with private or self-signed certificates, keep
-the default compatibility mode or explicitly enable certificate verification
-with a CA bundle:
+For internal services with self-signed certificates that are not in the trust
+store, certificate verification can be explicitly disabled with
+`-upstream-tls-verify=false`. The server logs a warning at startup, and
+`-production` rejects this setting. Disabling verification must not be used as
+a substitute for securing the server-client connection.
+
+Upstream HTTPS/WSS certificates are verified by default using the system trust
+store. When verification is enabled, `-upstream-ca-file` adds PEM certificates
+to the system trust store and has no effect while verification is disabled. The
+ordinary example client has no private-CA flag for its outbound WSS connection
+and uses the system trust store.
 
 ```shell
 ./server/server \
   -listener-mode split \
   -client-auth-file ./conf/client-auth.json \
+  -proxy-auth-file ./conf/proxy-auth.json \
   -connect-listen 172.168.0.126:8123 \
   -proxy-listen 172.168.0.126:8124 \
   -socks5-listen 172.168.0.126:2222 \
-  -upstream-tls-verify \
   -upstream-ca-file ./conf/private-ca.pem
 ```
-
-With `-upstream-tls-verify` omitted, upstream HTTPS/WSS certificate validation
-is disabled for compatibility with internal self-signed services. This setting
-must not be used as a substitute for securing the server-client connection.
-When verification is enabled, `-upstream-ca-file` adds PEM certificates to the
-system trust store. The ordinary example client has no private-CA flag for its
-outbound WSS connection and uses the system trust store.
 
 The example server does not impose an absolute lifetime on HTTP proxy requests.
 After response headers arrive, it closes a response whose body has produced no
@@ -354,8 +410,9 @@ number of connected clients.
 
 The SOCKS5 listener accepts TCP `CONNECT` requests. The username identifies the
 remotedialer client and must match a currently connected client ID. The
-password must be non-empty for protocol compatibility, but is not checked as a
-credential and does not provide caller authorization. Each active SOCKS5
+password must be non-empty. Without `-proxy-auth-file` it is not checked as a
+credential and does not provide caller authorization; with `-proxy-auth-file`
+configured, the password must match a configured caller token. Each active SOCKS5
 connection counts against `-socks5-limit`. Its 30-second handshake deadline
 ends after CONNECT succeeds, so established TCP streams have no absolute
 lifetime imposed by the example server. Keep the listener on a trusted internal
@@ -475,9 +532,11 @@ are:
   `total_peer_ws_connected` / `total_peer_ws_disconnected`: HA peer
   connection attempts and state changes, labeled by `peer`.
 
-The endpoint is unauthenticated. In split mode it is intentionally restricted
-to the internal proxy listener; in single mode, keep the listener on a trusted
-network or protect it with a reverse proxy.
+When `-proxy-auth-file` is configured, `/metrics` requires the same
+`X-Proxy-Token` caller token as `/client/...` (for example via Prometheus
+`http_headers`). Otherwise the endpoint is unauthenticated. In split mode it
+shares the internal proxy listener; in single mode, keep the listener on a
+trusted network or protect it with a reverse proxy.
 
 The library's metrics package also auto-registers these metrics during package
 initialization when `CATTLE_PROMETHEUS_METRICS=true`. Otherwise metric updates
@@ -514,11 +573,17 @@ mvn compile exec:java -Dexec.mainClass=com.liuchun2000.rdgw.examples.SimpleExamp
   without a token file must be migrated when server client authentication is
   enabled.
 - If `-client-auth-file` is omitted, the example server accepts any non-empty
-  `X-Tunnel-ID`; a token is not required by the server in this mode, although
-  the example client still requires and sends a token file. Treat this as an
-  unsafe compatibility mode, never as a public deployment configuration.
-- In single mode, `/client/...` shares the listener with `/connect`; network
-  isolation is required to prevent direct public access to the proxy route.
+  `X-Tunnel-ID` in compatibility mode. This is allowed only on loopback
+  listeners by default; a non-loopback listener requires `-client-auth-file` or
+  the explicit `-allow-insecure-listen` acknowledgement. Never use the
+  compatibility mode for a public deployment.
+- In single mode, `/client/...` and `/metrics` share the listener with
+  `/connect`; binding a non-loopback address requires `-allow-insecure-listen`
+  and network isolation to prevent direct public access to the proxy routes.
+  `-production` requires split mode.
+- Without `-proxy-auth-file`, `/client/...`, `/metrics`, and SOCKS5 do not
+  authenticate callers and rely on the network boundary. `-production` requires
+  `-proxy-auth-file`.
 - The proxy forwards individual HTTP/HTTPS/WS/WSS requests. It does not rewrite
   HTML, JavaScript, CSS, redirects, cookies, or absolute resource URLs, so it is
   not a transparent whole-site reverse proxy.
@@ -535,10 +600,10 @@ mvn compile exec:java -Dexec.mainClass=com.liuchun2000.rdgw.examples.SimpleExamp
   this automatically. Custom clients must implement the same heartbeat or the
   server will close an idle connection after 60 seconds.
 - Do not enable `-debug` in production. It enables tunnel data debugging and can
-  expose sensitive payloads in logs. The `CATTLE_TUNNEL_DATA_DEBUG=true`
-  environment variable has the same effect. The client example's `-debug`
-  option controls its log level; the server's `-debug` option enables
-  `PrintTunnelData`.
+  expose sensitive payloads in logs; `-production` rejects it. The
+  `CATTLE_TUNNEL_DATA_DEBUG=true` environment variable has the same effect. The
+  client example's `-debug` option controls its log level; the server's
+  `-debug` option enables `PrintTunnelData`.
 - `/metrics` exposes Prometheus counters for sessions, peers, and tunnel traffic;
   in split mode it is available on `-proxy-listen`, while single mode shares
   `-listen`.
