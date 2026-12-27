@@ -2,6 +2,7 @@
 /client/client
 /dummy/dummy
 /server/server
+/dist/
 **/.DS_Store
 .codex/
 AGENTS.md
