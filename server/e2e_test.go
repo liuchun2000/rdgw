@@ -17,6 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/liuchun2000/rdgw"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 func TestE2EHTTPProxy(t *testing.T) {
@@ -532,6 +533,181 @@ func TestE2ESOCKS5(t *testing.T) {
 	}
 	if limitedResp[0] != 0x05 || limitedResp[1] != 0x01 {
 		t.Fatalf("limit rejection reply = %v, want REP=0x01", limitedResp)
+	}
+}
+
+func TestE2EProxyMetrics(t *testing.T) {
+	env := startE2EEnv(t, e2eOptions{proxy: proxyConfig{
+		responseHeaderTimeout: 5 * time.Second,
+	}})
+	waitForSession(t, env.tunnel, e2eClientID)
+
+	upstream := httptest.NewServer(newE2EEchoHandler())
+	defer upstream.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(env.proxyURL(e2eClientID, "http", authorityOf(upstream), "/metrics-check"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	echoAddr := startE2ETCPEcho(t)
+	socksConn, err := dialE2ESOCKS5(t, ln.ln.Addr().String(), e2eClientID, "pass", echoAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := socksConn.Write([]byte("metrics")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len("metrics"))
+	if _, err := io.ReadFull(socksConn, buf); err != nil {
+		t.Fatal(err)
+	}
+	socksConn.Close()
+
+	scrape := func() string {
+		rec := httptest.NewRecorder()
+		promhttp.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		return rec.Body.String()
+	}
+	wants := []string{
+		`session_server_active_websocket_sessions{clientkey="e2e-client",peer="false"} 1`,
+		`session_server_proxy_http_active_requests 0`,
+		`session_server_proxy_socks5_active_connections 0`,
+		`session_server_total_proxy_http_requests{outcome="2xx",scheme="http"}`,
+		`session_server_proxy_http_request_duration_seconds_count{outcome="2xx",scheme="http"}`,
+		`session_server_total_proxy_socks5_connections{result="success"}`,
+		`session_server_proxy_socks5_handshake_duration_seconds_count{result="success"}`,
+		`session_server_proxy_socks5_session_duration_seconds_count`,
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var body string
+	for {
+		body = scrape()
+		missing := ""
+		for _, want := range wants {
+			if !strings.Contains(body, want) {
+				missing = want
+				break
+			}
+		}
+		if missing == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("metrics missing %q\n%s", missing, body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 失败路径按结果分类记录：非法目标计入 invalid_target。
+	badResp, err := client.Get(env.proxyURL(e2eClientID, "ftp", "example.com", "/bad"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if !strings.Contains(scrape(), `session_server_total_proxy_http_requests{outcome="invalid_target",scheme="ftp"}`) {
+		t.Fatal("invalid target outcome not recorded")
+	}
+}
+
+func TestE2ESOCKS5HalfClose(t *testing.T) {
+	env := startE2EEnv(t, e2eOptions{})
+	waitForSession(t, env.tunnel, e2eClientID)
+	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	socksAddr := ln.ln.Addr().String()
+
+	// 客户端写完请求后关闭写方向，目标需在收到 FIN 后再返回完整响应。
+	targetAddr := startE2EReadUntilEOFServer(t)
+	conn := dialE2ESOCKS5TCP(t, socksAddr, e2eClientID, "pass", targetAddr)
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("half-close-request")); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read half-close response: %v", err)
+	}
+	if want := "reply:half-close-request"; string(got) != want {
+		t.Fatalf("half-close response = %q, want %q", got, want)
+	}
+}
+
+func TestE2ESOCKS5HalfCloseReverse(t *testing.T) {
+	env := startE2EEnv(t, e2eOptions{})
+	waitForSession(t, env.tunnel, e2eClientID)
+	ln, err := startSocks5Listener(env.tunnel, "127.0.0.1:0", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	socksAddr := ln.ln.Addr().String()
+
+	// 目标先发 banner 并关闭写方向，随后继续读取客户端数据，验证反向半关闭。
+	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetLn.Close()
+	received := make(chan string, 1)
+	go func() {
+		c, err := targetLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		tcp := c.(*net.TCPConn)
+		if _, err := tcp.Write([]byte("banner")); err == nil {
+			_ = tcp.CloseWrite()
+		}
+		data, err := io.ReadAll(tcp)
+		if err == nil {
+			received <- string(data)
+		}
+	}()
+
+	conn := dialE2ESOCKS5TCP(t, socksAddr, e2eClientID, "pass", targetLn.Addr().String())
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	banner, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read banner: %v", err)
+	}
+	if string(banner) != "banner" {
+		t.Fatalf("banner = %q, want %q", banner, "banner")
+	}
+	// 收到对端 FIN 后写方向仍可用。
+	if _, err := conn.Write([]byte("after-fin")); err != nil {
+		t.Fatalf("write after peer half-close: %v", err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-received:
+		if got != "after-fin" {
+			t.Fatalf("target received = %q, want %q", got, "after-fin")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("target did not receive data after server half-close")
 	}
 }
 

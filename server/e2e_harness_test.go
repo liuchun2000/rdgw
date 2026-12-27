@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -266,4 +267,94 @@ func dialE2ESOCKS5(t *testing.T, proxyAddr, user, pass, targetAddr string) (net.
 		return nil, err
 	}
 	return dialer.Dial("tcp", targetAddr)
+}
+
+// startE2EReadUntilEOFServer 启动一个等到客户端 FIN 后才回包的 TCP 服务，
+// 用于验证 SOCKS5 半关闭能把写方向 EOF 传到目标侧。
+func startE2EReadUntilEOFServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen half-close target: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				data, err := io.ReadAll(c)
+				if err != nil {
+					return
+				}
+				_, _ = c.Write(append([]byte("reply:"), data...))
+			}(conn)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// dialE2ESOCKS5TCP 使用原始 SOCKS5 握手返回 *net.TCPConn，便于测试 TCP 半关闭。
+func dialE2ESOCKS5TCP(t *testing.T, proxyAddr, user, pass, targetAddr string) *net.TCPConn {
+	t.Helper()
+	raw, err := net.DialTimeout("tcp", proxyAddr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, ok := raw.(*net.TCPConn)
+	if !ok {
+		raw.Close()
+		t.Fatalf("SOCKS5 listener returned %T, want *net.TCPConn", raw)
+	}
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(conn, method); err != nil || method[0] != 0x05 || method[1] != 0x02 {
+		conn.Close()
+		t.Fatalf("method reply = %v, err = %v", method, err)
+	}
+	auth := []byte{0x01, byte(len(user))}
+	auth = append(auth, user...)
+	auth = append(auth, byte(len(pass)))
+	auth = append(auth, pass...)
+	if _, err := conn.Write(auth); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	authResp := make([]byte, 2)
+	if _, err := io.ReadFull(conn, authResp); err != nil || authResp[1] != 0x00 {
+		conn.Close()
+		t.Fatalf("auth reply = %v, err = %v", authResp, err)
+	}
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	ip := net.ParseIP(host).To4()
+	if ip == nil {
+		conn.Close()
+		t.Fatalf("target %q is not IPv4", targetAddr)
+	}
+	req := []byte{0x05, 0x01, 0x00, 0x01, ip[0], ip[1], ip[2], ip[3], byte(port >> 8), byte(port)}
+	if _, err := conn.Write(req); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	resp := make([]byte, 10)
+	if _, err := io.ReadFull(conn, resp); err != nil || resp[0] != 0x05 || resp[1] != 0x00 {
+		conn.Close()
+		t.Fatalf("connect reply = %v, err = %v", resp, err)
+	}
+	return conn
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net"
 	"reflect"
@@ -100,6 +101,31 @@ func TestSession_connectionData(t *testing.T) {
 	if got, want := string(buf), data; got != want {
 		t.Errorf("incorrect data, got %q, want %q", got, want)
 	}
+}
+
+func TestSession_closeWriteConnection(t *testing.T) {
+	s := setupDummySession(t, 0)
+	s.conn = &fakeWSConn{
+		writeMessageCallback: func(int, time.Time, []byte) error { return nil },
+	}
+	connID := getDummyConnectionID()
+	conn := newConnection(connID, s, "test", "test")
+	s.addConnection(connID, conn)
+
+	if err := s.serveMessage(context.Background(), bytes.NewReader(newCloseWrite(connID).Bytes())); err != nil {
+		t.Fatalf("serveMessage(CloseWrite) error = %v", err)
+	}
+	var buf [1]byte
+	if n, err := conn.Read(buf[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read after CloseWrite = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if _, err := conn.Write([]byte("still-open")); err != nil {
+		t.Fatalf("Write after CloseWrite failed: %v", err)
+	}
+	if s.getConnection(connID) != conn {
+		t.Fatal("CloseWrite removed the connection")
+	}
+	conn.Close()
 }
 
 func TestSession_pauseResumeConnection(t *testing.T) {

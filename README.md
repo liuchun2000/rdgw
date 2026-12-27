@@ -131,6 +131,247 @@ WebSocket handshake. The example process keeps running and reconnects after a
 connection failure using cancellable exponential backoff with jitter; SIGINT
 and SIGTERM stop the reconnect loop.
 
+### Usage modes
+
+The client command is the same in every mode (`-id`, `-token-file`, and
+`-connect`). What changes is the server listener layout and whether the server
+requires client tokens and caller tokens:
+
+| Mode | Server shape | `/connect` auth | Caller auth (`/client`, `/metrics`, SOCKS5) | Notes |
+|---|---|---|---|---|
+| Local development | single on loopback, no auth files | disabled | disabled | Warnings only; never expose publicly |
+| Shared-network single | single non-loopback + `-client-auth-file` + `-allow-insecure-listen` | client tokens | disabled unless `-proxy-auth-file` is set | `/connect`, `/client/...`, `/metrics` share one port |
+| Split, network boundary | split + `-client-auth-file` | client tokens | disabled | Restrict `-proxy-listen` and `-socks5-listen` with firewall/ACL |
+| Split, caller auth | split + `-client-auth-file` + `-proxy-auth-file` | client tokens | caller tokens | `X-Proxy-Token` for HTTP/WS/metrics; token as SOCKS5 password |
+| Strict production | `-production -listener-mode split` + both auth files | client tokens | caller tokens | Upstream TLS verification required; `-debug` and `-allow-insecure-listen` rejected |
+
+The default `-listen :8123` binds all interfaces, not loopback. For local
+development without auth files, pass `-listen 127.0.0.1:8123` explicitly.
+
+#### Local development (loopback single, no auth files)
+
+```shell
+# Server: loopback only; startup logs warnings about disabled auth.
+./server/server -listen 127.0.0.1:8123
+
+# Client: the example client still requires a token file, although the server
+# accepts any non-empty X-Tunnel-ID in this mode.
+printf '%s\n' 'local-dev-token' > conf/foo.token
+./client/client \
+  -id foo \
+  -token-file ./conf/foo.token \
+  -connect ws://127.0.0.1:8123/connect
+
+# Proxy and metrics require no X-Proxy-Token.
+curl 'http://127.0.0.1:8123/client/foo/http/127.0.0.1:8125/'
+curl -s 'http://127.0.0.1:8123/metrics' | grep session_server
+```
+
+To try SOCKS5 locally, add `-socks5-listen 127.0.0.1:2222`. Without
+`-proxy-auth-file`, the SOCKS5 password only needs to be non-empty.
+
+#### Single mode on a non-loopback address
+
+Single mode preserves the legacy one-port command shape. Because `/connect`,
+`/client/...`, `/metrics`, and `/socks5` share that port, a non-loopback
+address requires `-client-auth-file` and the explicit
+`-allow-insecure-listen` acknowledgement. Add `-proxy-auth-file` if callers
+must also send tokens.
+
+```shell
+./server/server \
+  -listener-mode single \
+  -allow-insecure-listen \
+  -id first-server \
+  -token peer-token \
+  -client-auth-file ./conf/client-auth.json \
+  -listen 172.168.0.126:8123 \
+  -socks5-listen 172.168.0.126:2222
+
+./client/client \
+  -id foo \
+  -token-file ./conf/foo.token \
+  -connect ws://172.168.0.126:8123/connect
+
+# Without -proxy-auth-file: no X-Proxy-Token; SOCKS5 password only non-empty.
+curl 'http://172.168.0.126:8123/client/foo/http/127.0.0.1:8125/'
+ssh -o 'ProxyCommand=socat - SOCKS5:172.168.0.126:%h:%p,socksport=2222,socksuser=foo,sockspass=pass' root@10.0.0.20
+```
+
+Protect the port with a trusted internal network boundary. With
+`-proxy-auth-file` added, use the caller-token examples below for `/client`,
+`/metrics`, and SOCKS5; `/connect` still uses client tokens.
+
+#### Split mode with network-boundary caller access
+
+Split mode separates `/connect` from `/client/...`, `/metrics`, and SOCKS5.
+Without `-proxy-auth-file`, callers are not authenticated and the internal
+listener addresses must be protected by firewall rules, security groups, or
+NetworkPolicy.
+
+```shell
+./server/server \
+  -listener-mode split \
+  -id first-server \
+  -token peer-token \
+  -client-auth-file ./conf/client-auth.json \
+  -connect-listen 172.168.0.126:8123 \
+  -proxy-listen 172.168.0.126:8124 \
+  -socks5-listen 172.168.0.126:2222
+
+./client/client \
+  -id foo \
+  -token-file ./conf/foo.token \
+  -connect ws://172.168.0.126:8123/connect
+
+# No X-Proxy-Token header is required.
+curl 'http://172.168.0.126:8124/client/foo/http/127.0.0.1:8125/'
+curl -s 'http://172.168.0.126:8124/metrics' | grep session_server
+
+# SOCKS5 password must be non-empty, but is not checked as a token.
+ssh -o 'ProxyCommand=socat - SOCKS5:172.168.0.126:%h:%p,socksport=2222,socksuser=foo,sockspass=pass' root@10.0.0.20
+```
+
+#### Split mode with caller authentication
+
+Create a separate caller-token list in `conf/proxy-auth.json`:
+
+```shell
+cat > conf/proxy-auth.json <<'EOF'
+["caller-token-current", "caller-token-next"]
+EOF
+```
+
+Start the server with both auth files:
+
+```shell
+./server/server \
+  -listener-mode split \
+  -id first-server \
+  -token peer-token \
+  -client-auth-file ./conf/client-auth.json \
+  -proxy-auth-file ./conf/proxy-auth.json \
+  -connect-listen 172.168.0.126:8123 \
+  -proxy-listen 172.168.0.126:8124 \
+  -socks5-listen 172.168.0.126:2222
+```
+
+The client command is unchanged; its token file authenticates the tunnel
+session, not proxy callers:
+
+```shell
+./client/client \
+  -id foo \
+  -token-file ./conf/foo.token \
+  -connect ws://172.168.0.126:8123/connect
+```
+
+Callers must present a configured caller token:
+
+```shell
+# HTTP/HTTPS/WS/WSS proxy: X-Proxy-Token header. It is stripped before
+# forwarding to the upstream target, so application headers such as
+# Authorization remain independent.
+curl -H 'X-Proxy-Token: caller-token-current' \
+  'http://172.168.0.126:8124/client/foo/https/internal.example.com/'
+
+# Metrics use the same header.
+curl -s -H 'X-Proxy-Token: caller-token-current' \
+  'http://172.168.0.126:8124/metrics' | grep session_server
+
+# SOCKS5: username is the client ID, password is the caller token.
+ssh -o 'ProxyCommand=socat - SOCKS5:172.168.0.126:%h:%p,socksport=2222,socksuser=foo,sockspass=caller-token-current' root@10.0.0.20
+```
+
+Notes:
+
+- Missing or invalid tokens receive `401 Unauthorized` for `/client/...` and
+  `/metrics`, and SOCKS5 authentication failure for SOCKS5.
+- SOCKS5 username/password fields are capped at 128 bytes; keep SOCKS5 caller
+  tokens within that limit.
+- WebSocket callers must send `X-Proxy-Token` in the upgrade request. Browsers
+  cannot set custom headers on WebSocket connections, so use a non-browser
+  client or a fronting reverse proxy that injects the header.
+- If `-proxy-auth-file` is configured but the loaded caller-token snapshot is
+  empty, caller requests fail closed.
+
+#### Strict production mode
+
+`-production` enables strict startup preflight checks: split mode, both auth
+files, upstream TLS verification enabled, and no `-debug` or
+`-allow-insecure-listen`. The example server does not terminate TLS itself;
+expose only `/connect` through a TLS-terminating reverse proxy and keep the
+listed addresses internal.
+
+```shell
+./server/server \
+  -production \
+  -listener-mode split \
+  -id first-server \
+  -token peer-token \
+  -client-auth-file ./conf/client-auth.json \
+  -proxy-auth-file ./conf/proxy-auth.json \
+  -connect-listen 127.0.0.1:8123 \
+  -proxy-listen 127.0.0.1:8124 \
+  -socks5-listen 127.0.0.1:2222
+```
+
+Client connection through the TLS terminator:
+
+```shell
+./client/client \
+  -id foo \
+  -token-file ./conf/foo.token \
+  -connect wss://rdgw.example.com/connect
+```
+
+All caller requests use the `X-Proxy-Token` or SOCKS5 password examples above.
+If upstream HTTPS/WSS services use a private CA, pass `-upstream-ca-file`
+instead of disabling verification; `-upstream-tls-verify=false` is rejected in
+production mode.
+
+#### Upstream HTTPS/WSS with private CA or self-signed certificates
+
+Upstream certificate verification is enabled by default using the system trust
+store.
+
+```shell
+# Private CA: keep verification enabled and add the CA bundle.
+./server/server \
+  -listener-mode split \
+  -client-auth-file ./conf/client-auth.json \
+  -proxy-auth-file ./conf/proxy-auth.json \
+  -connect-listen 172.168.0.126:8123 \
+  -proxy-listen 172.168.0.126:8124 \
+  -upstream-ca-file ./conf/private-ca.pem
+
+# Self-signed upstream in development/internal environments only.
+./server/server \
+  -listener-mode split \
+  -client-auth-file ./conf/client-auth.json \
+  -connect-listen 172.168.0.126:8123 \
+  -proxy-listen 172.168.0.126:8124 \
+  -upstream-tls-verify=false
+```
+
+Disabling verification logs a startup warning and is rejected by
+`-production`. `-upstream-ca-file` has no effect while verification is
+disabled.
+
+#### Auth file hot reload
+
+After editing `-client-auth-file`, `-proxy-auth-file`, or
+`-origin-allowlist-file`, send `SIGHUP` to the server process:
+
+```shell
+kill -HUP <server-pid>
+```
+
+All configured auth files reload together as one atomic snapshot. A failed
+parse keeps the previous snapshot active, and existing tunnel sessions are not
+disconnected. On platforms without `SIGHUP`, restart the server to load
+changes.
+
 ### Client authentication
 
 The server authorization file maps each client ID to one or more active
@@ -348,8 +589,17 @@ curl -v \
   'http://172.168.0.126:8124/client/foo/https/www.baidu.com/'
 ```
 
+When `-proxy-auth-file` is configured, add the caller token header:
+
+```shell
+curl -v \
+  -H 'X-Proxy-Token: caller-token-current' \
+  'http://172.168.0.126:8124/client/foo/https/www.baidu.com/'
+```
+
 For an upstream service requiring HTTP Basic Authentication, send the normal
-`Authorization` header. The proxy forwards ordinary application headers.
+`Authorization` header. The proxy forwards ordinary application headers; the
+caller token header is separate and is stripped before forwarding.
 
 ```shell
 curl -v \
@@ -367,6 +617,11 @@ the caller is separate: use `ws://` for an unencrypted server entry point, or
 ws://172.168.0.126:8124/client/foo/ws/internal.example.com/socket
 wss://proxy.example.com/client/foo/wss/internal.example.com/socket
 ```
+
+When `-proxy-auth-file` is configured, WebSocket upgrade requests must carry
+the same `X-Proxy-Token` header as HTTP proxy requests. Browsers cannot set
+custom headers on WebSocket connections; use a non-browser client or a fronting
+reverse proxy that injects the header.
 
 For internal services with self-signed certificates that are not in the trust
 store, certificate verification can be explicitly disabled with
@@ -415,8 +670,18 @@ credential and does not provide caller authorization; with `-proxy-auth-file`
 configured, the password must match a configured caller token. Each active SOCKS5
 connection counts against `-socks5-limit`. Its 30-second handshake deadline
 ends after CONNECT succeeds, so established TCP streams have no absolute
-lifetime imposed by the example server. Keep the listener on a trusted internal
-network.
+lifetime imposed by the example server. Established streams support TCP
+half-close in both directions: a FIN on one side is forwarded through the
+tunnel without truncating the reverse direction. The half-close signal reuses
+the existing tunnel error message with a reserved marker, so older peers keep
+the session alive and fall back to closing only that connection. Synchronous
+tunnel dial errors return `REP=0x04` when the client has no active
+session and `REP=0x06` on timeout; target-side dial failures are reported
+asynchronously after the optimistic CONNECT reply, so the client may first
+observe `REP=0x00` and then a closed stream. Keep the listener on a trusted
+internal network.
+
+Without `-proxy-auth-file`, the password only needs to be non-empty:
 
 ```shell
 ssh -o 'ProxyCommand=socat - SOCKS5:172.168.0.126:%h:%p,socksport=2222,socksuser=foo,sockspass=pass' root@10.0.0.20
@@ -424,6 +689,17 @@ ssh -o 'ProxyCommand=socat - SOCKS5:172.168.0.126:%h:%p,socksport=2222,socksuser
 
 ```shell
 ssh -o 'ProxyCommand=ncat --proxy 172.168.0.126:2222 --proxy-type socks5 --proxy-auth foo:pass %h %p' root@10.0.0.20
+```
+
+With `-proxy-auth-file`, replace the password with a configured caller token
+(maximum 128 bytes):
+
+```shell
+ssh -o 'ProxyCommand=socat - SOCKS5:172.168.0.126:%h:%p,socksport=2222,socksuser=foo,sockspass=caller-token-current' root@10.0.0.20
+```
+
+```shell
+ssh -o 'ProxyCommand=ncat --proxy 172.168.0.126:2222 --proxy-type socks5 --proxy-auth foo:caller-token-current %h %p' root@10.0.0.20
 ```
 
 ### Dummy HTTP service
@@ -510,6 +786,9 @@ separate internal listener exists:
 curl -s http://127.0.0.1:8123/metrics | grep session_server
 # split mode: use the -proxy-listen port
 curl -s http://127.0.0.1:8124/metrics | grep session_server
+# with -proxy-auth-file configured
+curl -s -H 'X-Proxy-Token: caller-token-current' \
+  http://127.0.0.1:8124/metrics | grep session_server
 ```
 
 Scrape it with any Prometheus-compatible collector. The main metric families
@@ -521,8 +800,12 @@ are:
 - `session_server_total_add_websocket_session` /
   `total_remove_websocket_session`: client sessions added and removed,
   labeled by `clientkey` and `peer`.
+- `session_server_active_websocket_sessions`: current active websocket
+  sessions, labeled by `clientkey` and `peer`.
 - `session_server_total_add_connections` /
   `total_remove_connections`: tunneled connections opened and closed,
+  labeled by `clientkey`, `proto`, and `addr`.
+- `session_server_active_connections`: current active tunneled connections,
   labeled by `clientkey`, `proto`, and `addr`.
 - `session_server_total_transmit_bytes` /
   `session_server_total_receive_bytes` /
@@ -531,10 +814,37 @@ are:
 - `session_server_total_peer_ws_attempt` /
   `total_peer_ws_connected` / `total_peer_ws_disconnected`: HA peer
   connection attempts and state changes, labeled by `peer`.
+- `session_server_proxy_http_active_requests` / `proxy_http_limit`: current
+  HTTP/WebSocket proxy concurrency and configured limit (0 means unlimited).
+- `session_server_total_proxy_http_requests` and
+  `session_server_proxy_http_request_duration_seconds`: request count and
+  duration, labeled by `scheme` and `outcome` (`2xx`/`3xx`/`4xx`/`5xx`,
+  `auth_failed`, `method_not_allowed`, `limit_exceeded`, `invalid_target`,
+  `unknown`).
+- `session_server_proxy_socks5_active_connections` / `proxy_socks5_limit`:
+  current SOCKS5 connections holding a slot and configured limit.
+- `session_server_total_proxy_socks5_connections` and
+  `session_server_proxy_socks5_handshake_duration_seconds`: SOCKS5 attempts and
+  handshake duration, labeled by `result` (`success`, `limit_exceeded`,
+  `auth_failed`, `handshake_error`, `protocol_error`, `dial_failed`).
+- `session_server_proxy_socks5_session_duration_seconds`: lifetime histogram of
+  established SOCKS5 connections.
 
 When `-proxy-auth-file` is configured, `/metrics` requires the same
-`X-Proxy-Token` caller token as `/client/...` (for example via Prometheus
-`http_headers`). Otherwise the endpoint is unauthenticated. In split mode it
+`X-Proxy-Token` caller token as `/client/...`. For example, a Prometheus scrape
+configuration can send the header with `http_headers`:
+
+```yaml
+scrape_configs:
+  - job_name: rdgw
+    static_configs:
+      - targets: ["172.168.0.126:8124"]
+    http_headers:
+      X-Proxy-Token:
+        values: ["caller-token-current"]
+```
+
+Without `-proxy-auth-file`, the endpoint is unauthenticated. In split mode it
 shares the internal proxy listener; in single mode, keep the listener on a
 trusted network or protect it with a reverse proxy.
 

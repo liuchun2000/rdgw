@@ -47,6 +47,20 @@ func TestNewServerMessage_266(t *testing.T) {
 	}
 }
 
+func TestCloseWriteMessageRoundTrip(t *testing.T) {
+	msg := newCloseWrite(42)
+	if msg.messageType != Error {
+		t.Fatalf("message type = %v, want Error for legacy compatibility", msg.messageType)
+	}
+	parsed, err := newServerMessage(bytes.NewReader(msg.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.messageType != Error || parsed.connID != 42 || !errors.Is(parsed.Err(), ErrCloseWrite) {
+		t.Fatalf("parsed = (%v, %d, %v), want (Error, 42, ErrCloseWrite)", parsed.messageType, parsed.connID, parsed.Err())
+	}
+}
+
 func TestNewServerMessageRejectsOversizeConnectAddress(t *testing.T) {
 	var buf bytes.Buffer
 	writeVarint := func(n int64) {
