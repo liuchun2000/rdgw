@@ -437,9 +437,10 @@ func resolveProxyTarget(req *http.Request) (proxyTarget, error) {
 	}
 }
 
-// validProxyClientID 校验头形式传入的 client ID；长度上限与 SOCKS5 用户名字段一致。
+// validProxyClientID 校验头形式传入的 client ID。
+// 上限与 SOCKS5 用户名字段一致（128 字节），使同一 client ID 在 HTTP/WS 与 SOCKS5 入口都能使用。
 func validProxyClientID(id string) bool {
-	if id == "" || len(id) > 255 {
+	if id == "" || len(id) > 128 {
 		return false
 	}
 	for i := 0; i < len(id); i++ {

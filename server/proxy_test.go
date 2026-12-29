@@ -265,7 +265,7 @@ func TestResolveProxyTargetHeaderCountGating(t *testing.T) {
 		{
 			name: "invalid client id too long",
 			headers: map[string]string{
-				clientIDHeader: strings.Repeat("a", 256), hostHeader: "svc.internal", schemeHeader: "http",
+				clientIDHeader: strings.Repeat("a", 129), hostHeader: "svc.internal", schemeHeader: "http",
 			},
 			wantErr: "invalid Rdgw-Client-Id",
 		},
@@ -302,6 +302,15 @@ func TestResolveProxyTargetHeaderCountGating(t *testing.T) {
 				t.Fatalf("resolveProxyTarget error = %v, want containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidProxyClientIDLengthLimit(t *testing.T) {
+	if !validProxyClientID(strings.Repeat("a", 128)) {
+		t.Fatal("128-byte client ID should be accepted")
+	}
+	if validProxyClientID(strings.Repeat("a", 129)) {
+		t.Fatal("129-byte client ID should be rejected")
 	}
 }
 
