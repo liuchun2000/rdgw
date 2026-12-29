@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,9 +32,18 @@ import (
 
 var counter int64
 
-// proxyTokenHeader 是调用方访问 /client/... 代理入口时携带的 token 请求头。
-// 使用独立头而不是 Authorization，避免与上游业务鉴权头冲突；转发前会被剥离。
-const proxyTokenHeader = "X-Proxy-Token"
+const (
+	// proxyTokenHeader 是调用方访问代理入口时携带的 token 请求头。
+	// 使用独立头而不是 Authorization，避免与上游业务鉴权头冲突；转发前会被剥离。
+	proxyTokenHeader = "X-Proxy-Token"
+	// 以下三个头齐全时启用头路由模式：URL 只表示目标路径，client/scheme/host 全部来自请求头。
+	clientIDHeader = "Rdgw-Client-Id"
+	hostHeader     = "Rdgw-Host"
+	schemeHeader   = "Rdgw-Scheme"
+)
+
+// proxyRouteHeaders 同时用于路由模式判定和转发前剥离，避免两处规则不一致。
+var proxyRouteHeaders = []string{clientIDHeader, hostHeader, schemeHeader}
 
 type authStore struct {
 	mu            sync.RWMutex
@@ -353,6 +363,94 @@ func (b *idleTimeoutBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// proxyTarget 是统一解析后的代理路由信息，老格式 URL 与三头格式共用同一套转发流程。
+type proxyTarget struct {
+	clientKey     string
+	scheme        string
+	hostAuthority string
+	pathEscaped   string
+}
+
+// errNoProxyRoute 表示请求未命中任何代理路由（既没有路由头，也不是老格式 /client/... 路径）。
+var errNoProxyRoute = errors.New("no proxy route")
+
+// resolveProxyTarget 按路由头是否齐全选择代理入口格式：
+// 三个头齐全时 URL 仅表示目标路径（含查询串），路由信息全部取自头；
+// 一个都不带时按老格式 /client/{id}/{scheme}/{host}/... 解析且不读取路由头；
+// 只带其中一部分时直接拒绝，避免头与路径混搭产生歧义。
+func resolveProxyTarget(req *http.Request) (proxyTarget, error) {
+	present := 0
+	for _, name := range proxyRouteHeaders {
+		if len(req.Header.Values(name)) > 0 {
+			present++
+		}
+	}
+	switch present {
+	case 0:
+		clientKey := req.PathValue("id")
+		if clientKey == "" {
+			return proxyTarget{}, errNoProxyRoute
+		}
+		scheme := req.PathValue("scheme")
+		pathEscaped, err := targetPath(req)
+		if err != nil {
+			return proxyTarget{}, fmt.Errorf("invalid proxy path: %w", err)
+		}
+		_, _, hostAuthority, err := normalizeTarget(scheme, req.PathValue("host"))
+		if err != nil {
+			return proxyTarget{}, fmt.Errorf("invalid target: %w", err)
+		}
+		return proxyTarget{
+			clientKey:     clientKey,
+			scheme:        scheme,
+			hostAuthority: hostAuthority,
+			pathEscaped:   pathEscaped,
+		}, nil
+	case len(proxyRouteHeaders):
+		for _, name := range proxyRouteHeaders {
+			if len(req.Header.Values(name)) != 1 {
+				return proxyTarget{}, fmt.Errorf("%s must have exactly one value", name)
+			}
+		}
+		clientKey := req.Header.Get(clientIDHeader)
+		if !validProxyClientID(clientKey) {
+			return proxyTarget{}, fmt.Errorf("invalid %s", clientIDHeader)
+		}
+		scheme := strings.ToLower(req.Header.Get(schemeHeader))
+		_, _, hostAuthority, err := normalizeTarget(scheme, req.Header.Get(hostHeader))
+		if err != nil {
+			return proxyTarget{}, fmt.Errorf("invalid target: %w", err)
+		}
+		pathEscaped := req.URL.EscapedPath()
+		if !strings.HasPrefix(pathEscaped, "/") {
+			pathEscaped = "/" + pathEscaped
+		}
+		return proxyTarget{
+			clientKey:     clientKey,
+			scheme:        scheme,
+			hostAuthority: hostAuthority,
+			pathEscaped:   pathEscaped,
+		}, nil
+	default:
+		return proxyTarget{}, fmt.Errorf("%s, %s and %s must be provided together",
+			clientIDHeader, hostHeader, schemeHeader)
+	}
+}
+
+// validProxyClientID 校验头形式传入的 client ID；长度上限与 SOCKS5 用户名字段一致。
+func validProxyClientID(id string) bool {
+	if id == "" || len(id) > 255 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c <= ' ' || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	return true
+}
+
 func targetPath(req *http.Request) (string, error) {
 	escaped := req.URL.EscapedPath()
 	parts := strings.Split(escaped, "/")
@@ -382,8 +480,11 @@ func applyRewrite(pr *httputil.ProxyRequest, target *url.URL, hostAuthority, pat
 		pr.Out.URL.RawPath = pathEscaped
 	}
 	pr.Out.Host = hostAuthority
-	// 调用方 token 只用于 proxy 入口鉴权，不能透传给任意上游目标
+	// 入口鉴权与路由头只用于 proxy 入口，不能透传给任意上游目标
 	pr.Out.Header.Del(proxyTokenHeader)
+	for _, name := range proxyRouteHeaders {
+		pr.Out.Header.Del(name)
+	}
 	pr.SetXForwarded()
 	proto := "http"
 	if targetScheme == "https" {
@@ -393,49 +494,39 @@ func applyRewrite(pr *httputil.ProxyRequest, target *url.URL, hostAuthority, pat
 	pr.Out.Header.Set("X-Forwarded-Host", hostAuthority)
 }
 
-func newProxy(server *rdgw.Server, req *http.Request, cfg proxyConfig) (*httputil.ReverseProxy, error) {
-	clientKey := req.PathValue("id")
-	scheme := req.PathValue("scheme")
-	_, _, hostAuthority, err := normalizeTarget(scheme, req.PathValue("host"))
-	if err != nil {
-		return nil, err
-	}
-	pathEscaped, err := targetPath(req)
-	if err != nil {
-		return nil, err
-	}
+func newProxy(server *rdgw.Server, target proxyTarget, cfg proxyConfig) (*httputil.ReverseProxy, error) {
 	// Path 存解码值、RawPath 存原始转义值，保证标准库按 RawPath 原样转发
-	path, err := url.PathUnescape(pathEscaped)
+	path, err := url.PathUnescape(target.pathEscaped)
 	if err != nil {
 		return nil, err
 	}
-	targetScheme := scheme
-	if scheme == "ws" {
+	targetScheme := target.scheme
+	if targetScheme == "ws" {
 		targetScheme = "http"
-	} else if scheme == "wss" {
+	} else if targetScheme == "wss" {
 		targetScheme = "https"
 	}
-	target := &url.URL{Scheme: targetScheme, Host: hostAuthority}
+	upstream := &url.URL{Scheme: targetScheme, Host: target.hostAuthority}
 	pool := cfg.transports
 	if pool == nil {
 		pool = &transportPool{}
 	}
-	transport := pool.get(clientKey, server, cfg)
+	transport := pool.get(target.clientKey, server, cfg)
 	proxy := &httputil.ReverseProxy{
 		Transport:     idleTimeoutTransport{base: transport, timeout: cfg.idleTimeout},
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			applyRewrite(pr, target, hostAuthority, path, pathEscaped, targetScheme)
+			applyRewrite(pr, upstream, target.hostAuthority, path, target.pathEscaped, targetScheme)
 		},
 		ErrorHandler: func(rw http.ResponseWriter, r *http.Request, err error) {
-			logrus.Errorf("proxy %s://%s via client %s failed: %v", scheme, hostAuthority, clientKey, err)
+			logrus.Errorf("proxy %s://%s via client %s failed: %v", target.scheme, target.hostAuthority, target.clientKey, err)
 			http.Error(rw, "upstream proxy failed: "+err.Error(), http.StatusBadGateway)
 		},
 	}
 	return proxy, nil
 }
 
-func proxyRequest(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cfg proxyConfig) string {
+func proxyRequest(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, target proxyTarget, cfg proxyConfig) string {
 	if !tryAcquire(cfg.httpLimit) {
 		http.Error(rw, "proxy busy", http.StatusServiceUnavailable)
 		return "limit_exceeded"
@@ -443,7 +534,7 @@ func proxyRequest(server *rdgw.Server, rw http.ResponseWriter, req *http.Request
 	metrics.IncProxyHTTPActiveRequests()
 	defer metrics.DecProxyHTTPActiveRequests()
 	defer release(cfg.httpLimit)
-	proxy, err := newProxy(server, req, cfg)
+	proxy, err := newProxy(server, target, cfg)
 	if err != nil {
 		http.Error(rw, "invalid target", http.StatusBadRequest)
 		return "invalid_target"
@@ -472,6 +563,9 @@ func proxyAuthHandler(auth *authStore, next http.Handler) http.Handler {
 func dispatch(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cfg proxyConfig) {
 	start := time.Now()
 	scheme := req.PathValue("scheme")
+	if scheme == "" {
+		scheme = strings.ToLower(req.Header.Get(schemeHeader))
+	}
 	outcome := "unknown"
 	defer func() {
 		metrics.ObserveProxyHTTPRequest(scheme, outcome, time.Since(start))
@@ -481,6 +575,18 @@ func dispatch(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cf
 		http.Error(rw, "proxy authentication required", http.StatusUnauthorized)
 		return
 	}
+	target, err := resolveProxyTarget(req)
+	if err != nil {
+		if errors.Is(err, errNoProxyRoute) {
+			outcome = "not_found"
+			http.NotFound(rw, req)
+			return
+		}
+		outcome = "invalid_target"
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	scheme = target.scheme
 	if isWebSocketRequest(req) {
 		if req.Method != http.MethodGet {
 			outcome = "method_not_allowed"
@@ -489,7 +595,7 @@ func dispatch(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cf
 			return
 		}
 	}
-	outcome = proxyRequest(server, rw, req, cfg)
+	outcome = proxyRequest(server, rw, req, target, cfg)
 }
 
 func main() {
@@ -694,6 +800,8 @@ func main() {
 	clientHandler := func(rw http.ResponseWriter, req *http.Request) { dispatch(handler, rw, req, proxyCfg) }
 	proxyRouter.HandleFunc("/client/{id}/{scheme}/{host}", clientHandler)
 	proxyRouter.HandleFunc("/client/{id}/{scheme}/{host}/{path...}", clientHandler)
+	// 兜底路由承接三头格式的任意目标路径；/metrics 等具体路由优先级更高，不受影响。
+	proxyRouter.HandleFunc("/", clientHandler)
 	if mode == "single" {
 		// 单监听模式没有独立的内部代理端口，只能与 /connect 共用监听器。
 		connectRouter.HandleFunc("/metrics", func(rw http.ResponseWriter, req *http.Request) {
@@ -701,6 +809,7 @@ func main() {
 		})
 		connectRouter.HandleFunc("/client/{id}/{scheme}/{host}", clientHandler)
 		connectRouter.HandleFunc("/client/{id}/{scheme}/{host}/{path...}", clientHandler)
+		connectRouter.HandleFunc("/", clientHandler)
 	}
 	addresses := []string{addr}
 	routers := []*http.ServeMux{connectRouter}

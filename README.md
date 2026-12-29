@@ -590,6 +590,42 @@ curl -v \
   'http://172.168.0.126:8124/client/foo/https/www.baidu.com/'
 ```
 
+#### Header-based routing (alternative URL format)
+
+Instead of encoding the client ID, scheme, and target host in the URL path, a
+caller can pass all three as request headers while the URL only carries the
+target path and query string:
+
+```text
+http://SERVER:PROXY_PORT/TARGET_PATH
+Rdgw-Client-Id: CLIENT_ID
+Rdgw-Scheme: http|https|ws|wss
+Rdgw-Host: TARGET_HOST[:PORT]
+```
+
+```shell
+curl -v \
+  -H 'Rdgw-Client-Id: foo' \
+  -H 'Rdgw-Scheme: https' \
+  -H 'Rdgw-Host: internal.example.com:8443' \
+  -H 'X-Proxy-Token: caller-token-current' \
+  'http://172.168.0.126:8124/api/status'
+```
+
+All three headers must be present together. If none are present, the legacy
+`/client/CLIENT_ID/SCHEME/TARGET_HOST[:PORT]/TARGET_PATH` URL format is used and
+these headers are ignored; if only one or two are present, the request is
+rejected with `400`. Supported schemes, explicit target ports, application
+headers, `X-Proxy-Token` authentication, timeouts, concurrency limits, and
+WebSocket upgrades behave identically in both formats. The three routing headers
+and `X-Proxy-Token` are stripped before forwarding to the upstream target.
+
+Because the header format uses arbitrary target paths, the specific routes
+`/connect` and `/metrics` take precedence on the listener; avoid targeting an
+upstream path that starts with one of those reserved paths. Browsers cannot set
+custom headers on WebSocket connections, so the header format requires a
+non-browser client or a fronting reverse proxy that injects the headers.
+
 When `-proxy-auth-file` is configured, add the caller token header:
 
 ```shell
@@ -618,6 +654,10 @@ the caller is separate: use `ws://` for an unencrypted server entry point, or
 ws://172.168.0.126:8124/client/foo/ws/internal.example.com/socket
 wss://proxy.example.com/client/foo/wss/internal.example.com/socket
 ```
+
+With header-based routing, `Rdgw-Scheme: ws` or `Rdgw-Scheme: wss` selects the
+target-side protocol and the URL is simply the upgrade path (for example
+`ws://172.168.0.126:8124/socket`).
 
 When `-proxy-auth-file` is configured, WebSocket upgrade requests must carry
 the same `X-Proxy-Token` header as HTTP proxy requests. Browsers cannot set

@@ -181,6 +181,168 @@ func TestNormalizeTargetRejectsInvalidHostCharacters(t *testing.T) {
 	}
 }
 
+func TestResolveProxyTargetHeaderMode(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://proxy:8124/api/v1/a%2Fb?k=1", nil)
+	req.Header.Set(clientIDHeader, "foo")
+	req.Header.Set(hostHeader, "internal.example.com:8443")
+	req.Header.Set(schemeHeader, "HTTPS")
+
+	got, err := resolveProxyTarget(req)
+	if err != nil {
+		t.Fatalf("resolveProxyTarget error: %v", err)
+	}
+	want := proxyTarget{
+		clientKey:     "foo",
+		scheme:        "https",
+		hostAuthority: "internal.example.com:8443",
+		pathEscaped:   "/api/v1/a%2Fb",
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestResolveProxyTargetLegacyMode(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet,
+		"http://proxy:8124/client/foo/wss/svc.internal:8443/a%2Fb?k=1", nil)
+	req.SetPathValue("id", "foo")
+	req.SetPathValue("scheme", "wss")
+	req.SetPathValue("host", "svc.internal:8443")
+	got, err := resolveProxyTarget(req)
+	if err != nil {
+		t.Fatalf("resolveProxyTarget error: %v", err)
+	}
+	want := proxyTarget{
+		clientKey:     "foo",
+		scheme:        "wss",
+		hostAuthority: "svc.internal:8443",
+		pathEscaped:   "/a%2Fb",
+	}
+	if got != want {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestResolveProxyTargetHeaderCountGating(t *testing.T) {
+	cases := []struct {
+		name    string
+		headers map[string]string
+		url     string
+		wantErr string
+	}{
+		{
+			name:    "only client header",
+			headers: map[string]string{clientIDHeader: "foo"},
+			url:     "http://proxy:8124/client/foo/http/svc.internal/api",
+			wantErr: "must be provided together",
+		},
+		{
+			name:    "client and host headers",
+			headers: map[string]string{clientIDHeader: "foo", hostHeader: "svc.internal"},
+			url:     "http://proxy:8124/api",
+			wantErr: "must be provided together",
+		},
+		{
+			name:    "scheme and host headers",
+			headers: map[string]string{schemeHeader: "https", hostHeader: "svc.internal"},
+			url:     "http://proxy:8124/api",
+			wantErr: "must be provided together",
+		},
+		{
+			name: "duplicate client header",
+			headers: map[string]string{
+				clientIDHeader: "foo", hostHeader: "svc.internal", schemeHeader: "http",
+			},
+			wantErr: "exactly one value",
+		},
+		{
+			name: "invalid client id with slash",
+			headers: map[string]string{
+				clientIDHeader: "foo/bar", hostHeader: "svc.internal", schemeHeader: "http",
+			},
+			wantErr: "invalid Rdgw-Client-Id",
+		},
+		{
+			name: "invalid client id too long",
+			headers: map[string]string{
+				clientIDHeader: strings.Repeat("a", 256), hostHeader: "svc.internal", schemeHeader: "http",
+			},
+			wantErr: "invalid Rdgw-Client-Id",
+		},
+		{
+			name: "invalid scheme",
+			headers: map[string]string{
+				clientIDHeader: "foo", hostHeader: "svc.internal", schemeHeader: "ftp",
+			},
+			wantErr: "invalid target",
+		},
+		{
+			name: "invalid host authority",
+			headers: map[string]string{
+				clientIDHeader: "foo", hostHeader: "user@svc.internal", schemeHeader: "http",
+			},
+			wantErr: "invalid target",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawURL := tc.url
+			if rawURL == "" {
+				rawURL = "http://proxy:8124/api"
+			}
+			req := httptest.NewRequest(http.MethodGet, rawURL, nil)
+			for name, value := range tc.headers {
+				req.Header.Set(name, value)
+			}
+			if tc.name == "duplicate client header" {
+				req.Header.Add(clientIDHeader, "bar")
+			}
+			_, err := resolveProxyTarget(req)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("resolveProxyTarget error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestResolveProxyTargetNoRoute(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://proxy:8124/api/status", nil)
+	if _, err := resolveProxyTarget(req); !errors.Is(err, errNoProxyRoute) {
+		t.Fatalf("error = %v, want errNoProxyRoute", err)
+	}
+}
+
+// 入口路由头与调用方 token 仅用于代理入口，转发时必须一并剥离。
+func TestApplyRewriteStripsRoutingHeaders(t *testing.T) {
+	in := httptest.NewRequest(http.MethodGet, "http://10.0.0.1:8124/api/status", nil)
+	in.RemoteAddr = "192.0.2.9:41234"
+	in.Header.Set(proxyTokenHeader, "caller-secret")
+	in.Header.Set(clientIDHeader, "foo")
+	in.Header.Set(hostHeader, "internal.example.com:8443")
+	in.Header.Set(schemeHeader, "https")
+	in.Header.Set("Authorization", "Basic dXNlcjpwYXNz")
+
+	out := in.Clone(context.Background())
+	pr := &httputil.ProxyRequest{In: in, Out: out}
+	applyRewrite(pr, &url.URL{Scheme: "https", Host: "internal.example.com:8443"},
+		"internal.example.com:8443", "/api/status", "/api/status", "https")
+
+	for _, name := range append(append([]string(nil), proxyRouteHeaders...), proxyTokenHeader) {
+		if got := out.Header.Get(name); got != "" {
+			t.Fatalf("%s leaked upstream: %q", name, got)
+		}
+	}
+	if got := out.Header.Get("Authorization"); got != "Basic dXNlcjpwYXNz" {
+		t.Fatalf("Authorization header = %q, want preserved", got)
+	}
+	if got := out.Host; got != "internal.example.com:8443" {
+		t.Fatalf("out Host = %q, want internal.example.com:8443", got)
+	}
+	if got := out.Header.Get("X-Forwarded-Proto"); got != "https" {
+		t.Fatalf("X-Forwarded-Proto = %q, want https", got)
+	}
+}
+
 // 回归：countFlag 必须同时识别 -x 和 --x 形式，且 -- 后停止扫描
 func TestCountFlagDoubleDash(t *testing.T) {
 	oldArgs := os.Args
