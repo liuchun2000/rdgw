@@ -109,6 +109,7 @@ func startE2EEnv(t *testing.T, opts e2eOptions) *e2eEnv {
 	clientHandler := func(rw http.ResponseWriter, req *http.Request) { dispatch(tunnel, rw, req, cfg) }
 	proxyMux.HandleFunc("/client/{id}/{scheme}/{host}", clientHandler)
 	proxyMux.HandleFunc("/client/{id}/{scheme}/{host}/{path...}", clientHandler)
+	proxyMux.HandleFunc("/", clientHandler)
 	env.proxyServer = httptest.NewServer(proxyMux)
 
 	headers := opts.headers
@@ -147,6 +148,11 @@ func waitForSession(t *testing.T, tunnel *rdgw.Server, clientID string) {
 
 func (e *e2eEnv) proxyURL(clientID, scheme, hostAuthority, pathAndQuery string) string {
 	return e.proxyServer.URL + "/client/" + clientID + "/" + scheme + "/" + hostAuthority + pathAndQuery
+}
+
+// headerProxyURL 构造三头格式的请求地址：URL 只保留目标路径与查询串。
+func (e *e2eEnv) headerProxyURL(pathAndQuery string) string {
+	return e.proxyServer.URL + pathAndQuery
 }
 
 // e2eEchoRequest 记录上游收到的请求，用于验证代理转发是否保真。

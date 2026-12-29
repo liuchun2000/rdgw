@@ -1135,3 +1135,182 @@ func TestE2EClientReconnect(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestE2EHeaderModeHTTPProxy(t *testing.T) {
+	upstream := httptest.NewServer(newE2EEchoHandler())
+	defer upstream.Close()
+	authority := authorityOf(upstream)
+
+	env := startE2EEnv(t, e2eOptions{proxy: proxyConfig{
+		responseHeaderTimeout: 5 * time.Second,
+		httpLimit:             make(chan struct{}, 4),
+	}})
+	waitForSession(t, env.tunnel, e2eClientID)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	req, err := http.NewRequest(http.MethodGet, env.headerProxyURL("/api/v1/a%2Fb?k=1&k=2"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(clientIDHeader, e2eClientID)
+	req.Header.Set(hostHeader, authority)
+	req.Header.Set(schemeHeader, "HTTP")
+	req.Header.Set(proxyTokenHeader, "caller-secret")
+	req.Header.Set("X-Trace-Id", "trace-header-mode")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("header mode status = %d, want 200", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Echo-Upstream") != "yes" {
+		t.Fatal("response did not come from upstream")
+	}
+	var got e2eEchoRequest
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Method != http.MethodGet || got.EscapedPath != "/api/v1/a%2Fb" || got.RawQuery != "k=1&k=2" {
+		t.Fatalf("forwarded request = %+v", got)
+	}
+	if got.Host != authority {
+		t.Fatalf("upstream Host = %q, want %q", got.Host, authority)
+	}
+	if got.Header.Get("X-Trace-Id") != "trace-header-mode" {
+		t.Fatalf("application header not forwarded: %+v", got.Header)
+	}
+	if got.Header.Get("X-Forwarded-Proto") != "http" || got.Header.Get("X-Forwarded-Host") != authority ||
+		got.Header.Get("X-Forwarded-For") == "" {
+		t.Fatalf("X-Forwarded headers = %+v", got.Header)
+	}
+	for _, name := range append(append([]string(nil), proxyRouteHeaders...), proxyTokenHeader) {
+		if got.Header.Get(name) != "" {
+			t.Fatalf("%s leaked upstream: %+v", name, got.Header)
+		}
+	}
+
+	// 部分路由头一律 400；不带路由头且路径不是老格式时返回 404。
+	for _, headers := range []map[string]string{
+		{clientIDHeader: e2eClientID},
+		{clientIDHeader: e2eClientID, hostHeader: authority},
+		{schemeHeader: "http", hostHeader: authority},
+	} {
+		partial, err := http.NewRequest(http.MethodGet, env.headerProxyURL("/api/status"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range headers {
+			partial.Header.Set(name, value)
+		}
+		partialResp, err := client.Do(partial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		partialResp.Body.Close()
+		if partialResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("partial headers %v status = %d, want 400", headers, partialResp.StatusCode)
+		}
+	}
+	notFoundResp, err := client.Get(env.headerProxyURL("/api/status"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("no headers on plain path status = %d, want 404", notFoundResp.StatusCode)
+	}
+
+	// 老格式不带路由头仍然可用，且不读取路由头。
+	legacyResp, err := client.Get(env.proxyURL(e2eClientID, "http", authority, "/legacy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyResp.Body.Close()
+	if legacyResp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy format status = %d, want 200", legacyResp.StatusCode)
+	}
+	var legacyGot e2eEchoRequest
+	if err := json.NewDecoder(legacyResp.Body).Decode(&legacyGot); err != nil {
+		t.Fatal(err)
+	}
+	if legacyGot.Path != "/legacy" || legacyGot.Host != authority {
+		t.Fatalf("legacy forwarded request = %+v", legacyGot)
+	}
+}
+
+func TestE2EHeaderModeAuthAndWebSocket(t *testing.T) {
+	proxyAuthPath := writeE2EJSON(t, "header-proxy-auth.json", `["caller-header-secret"]`)
+	store := &authStore{proxyAuthFile: proxyAuthPath}
+	if err := store.reload(); err != nil {
+		t.Fatal(err)
+	}
+	env := startE2EEnv(t, e2eOptions{proxy: proxyConfig{
+		proxyAuth:             store,
+		responseHeaderTimeout: 5 * time.Second,
+	}})
+	waitForSession(t, env.tunnel, e2eClientID)
+
+	upstream := httptest.NewServer(newE2EEchoHandler())
+	defer upstream.Close()
+	wsTarget := httptest.NewServer(newE2EWSHandler())
+	defer wsTarget.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	headerReq, err := http.NewRequest(http.MethodGet, env.headerProxyURL("/auth-check"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headerReq.Header.Set(clientIDHeader, e2eClientID)
+	headerReq.Header.Set(hostHeader, authorityOf(upstream))
+	headerReq.Header.Set(schemeHeader, "http")
+	unauthed, err := client.Do(headerReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthed.Body.Close()
+	if unauthed.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("header mode without caller token status = %d, want 401", unauthed.StatusCode)
+	}
+
+	headerReq.Header.Set(proxyTokenHeader, "caller-header-secret")
+	authed, err := client.Do(headerReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authed.Body.Close()
+	if authed.StatusCode != http.StatusOK {
+		t.Fatalf("header mode with caller token status = %d, want 200", authed.StatusCode)
+	}
+	var got e2eEchoRequest
+	if err := json.NewDecoder(authed.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Path != "/auth-check" || got.Header.Get(proxyTokenHeader) != "" {
+		t.Fatalf("header mode forwarded request = %+v", got)
+	}
+
+	wsHeaders := http.Header{
+		clientIDHeader:   {e2eClientID},
+		hostHeader:       {authorityOf(wsTarget)},
+		schemeHeader:     {"ws"},
+		proxyTokenHeader: {"caller-header-secret"},
+	}
+	wsURL := "ws" + strings.TrimPrefix(env.headerProxyURL("/socket"), "http")
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, wsHeaders)
+	if err != nil {
+		if resp != nil {
+			t.Fatalf("header mode websocket dial failed with status %d: %v", resp.StatusCode, err)
+		}
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("header-ws")); err != nil {
+		t.Fatal(err)
+	}
+	_, echo, err := conn.ReadMessage()
+	if err != nil || string(echo) != "echo:header-ws" {
+		t.Fatalf("header mode websocket echo = %q, err = %v", echo, err)
+	}
+}
