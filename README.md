@@ -612,12 +612,14 @@ curl -v \
   'http://172.168.0.126:8124/api/status'
 ```
 
-All three headers must be present together. If none are present, the legacy
-`/client/CLIENT_ID/SCHEME/TARGET_HOST[:PORT]/TARGET_PATH` URL format is used and
-these headers are ignored; if only one or two are present, the request is
-rejected with `400`. Supported schemes, explicit target ports, application
-headers, `X-Proxy-Token` authentication, timeouts, concurrency limits, and
-WebSocket upgrades behave identically in both formats. The three routing headers
+`Rdgw-Client-Id` must be 1–128 bytes with no whitespace, control characters, or
+path separators, matching the SOCKS5 username limit so the same client ID works
+for both HTTP/WS and SOCKS5. All three headers must be present together. If none
+are present, the legacy `/client/CLIENT_ID/SCHEME/TARGET_HOST[:PORT]/TARGET_PATH`
+URL format is used and these headers are ignored; if only one or two are
+present, the request is rejected with `400`. Supported schemes, explicit target
+ports, application headers, `X-Proxy-Token` authentication, timeouts,
+concurrency limits, and WebSocket upgrades behave identically in both formats. The three routing headers
 and `X-Proxy-Token` are stripped before forwarding to the upstream target.
 
 Because the header format uses arbitrary target paths, the specific routes
