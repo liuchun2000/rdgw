@@ -124,7 +124,7 @@ spec:
 
 ### 2. Pod 内 InitContainer 设置 iptables 重定向
 
-为 agent 容器设置固定 `runAsUser: 10001`，使 InitContainer 可以按 UID 排除 agent 自身出站，避免回环；同时排除 rdgw server 地址、loopback 与云元数据地址：
+为 agent 容器设置固定 `runAsUser: 10001`，使 InitContainer 可以按 UID 排除 agent 自身出站，避免回环；同时排除本地集群网段（Pod CIDR 与 Service CIDR）、rdgw server 地址、loopback 与云元数据地址。这样数据库、Kafka、MQ 等集群内依赖按本地网段直连，只有访问其他 rdgw client 内网（非本地网段）的流量才进入 agent：
 
 ```yaml
 initContainers:
@@ -142,6 +142,8 @@ initContainers:
         iptables -t nat -A RDGW_AGENT -m owner --uid-owner 10001 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 127.0.0.0/8 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 169.254.169.254/32 -j RETURN
+        iptables -t nat -A RDGW_AGENT -d 10.233.0.0/16 -j RETURN
+        iptables -t nat -A RDGW_AGENT -d 10.96.0.0/12 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 10.0.0.10/32 -j RETURN
         iptables -t nat -A RDGW_AGENT -p tcp -j REDIRECT --to-ports 18080
 containers:
@@ -164,6 +166,8 @@ containers:
 要点：
 
 - Pod 内容器共享 network namespace，因此一条 OUTPUT 规则即可覆盖同 Pod 所有业务容器的出站 TCP。
+- `10.233.0.0/16` 与 `10.96.0.0/12` 分别示例 Pod CIDR 与 Service ClusterIP CIDR，需替换为实际集群网段（Headless Service 解析为 Pod IP，由 Pod CIDR 覆盖；ClusterIP 由 Service CIDR 覆盖）。同时排除两者可避免 kube-proxy 在 `nat/OUTPUT` 先将 ClusterIP DNAT 为 Pod IP 导致按 Service CIDR 匹配失效。集群节点 IP 网段如需直连也应一并 `RETURN`。
+- **网段不重叠是前提**：server 侧 K8s 的 Pod/Service CIDR 不得与任何 rdgw client 内网网段重叠，否则访问该 client 的目标 IP 会被本地网段规则放行、无法进入 agent；地址规划阶段应为 server 侧分配独立网段。
 - `REDIRECT` 在 Linux 下由 agent 通过 `SO_ORIG_DST` 读取原始目的 IP:Port，避免非 443 端口被误判；非 Linux 平台回退到 `SNI:443`。
 - UDP（DNS）、ICMP、Unix domain socket、HTTP/3（QUIC/UDP 443）不受 TCP 重定向影响。
 - `PodSecurity restricted` 会禁止 `NET_ADMIN`；此时可改用 Istio CNI / Cilium 在节点侧完成重定向，或只采用显式代理模式。
