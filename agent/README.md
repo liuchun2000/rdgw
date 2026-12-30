@@ -41,6 +41,23 @@ go test -race ./...
 go build -o rdgw-agent .
 ```
 
+### Docker image
+
+```bash
+cd agent
+docker build -t your-registry/rdgw-agent:latest .
+```
+
+The `Dockerfile` uses a multi-stage static build with `golang:1.27.5-alpine3.25` as both builder and runtime base image by default (allowing offline builds when that image is present locally). For a smaller runtime image, pass `--build-arg RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot`. The container runs as UID 10001 (matching the InitContainer's `--uid-owner 10001` exclusion rule). iptables redirection is still performed by the InitContainer (`alpine:3.20`) at Pod startup, so the agent container needs no `NET_ADMIN`:
+
+```bash
+docker run --rm -p 18080:18080 \
+  -v "$PWD/agent.json:/etc/rdgw-agent/agent.json:ro" \
+  -e RDGW_PROXY_TOKEN \
+  your-registry/rdgw-agent:latest \
+  -config /etc/rdgw-agent/agent.json
+```
+
 Example configuration file (command-line flags override fields with the same names):
 
 ```json
@@ -49,13 +66,8 @@ Example configuration file (command-line flags override fields with the same nam
   "mode": "transparent",
   "server_addr": "http://10.0.0.10:8124",
   "socks5_addr": "10.0.0.10:2222",
-  "proxy_token": "optional-in-config-use-env-in-k8s",
-  "default_client_id": "region-a",
-  "client_id_rules": [
-    { "hosts": ["*.bank.internal"], "client_id": "secure-region" },
-    { "hosts": ["api.internal"], "path_prefix": "/v2/", "client_id": "region-c" }
-  ],
-  "bypass_hosts": ["*.pinned.example", "10.0.0.0/8"],
+  "trust_client_id_header": true,
+  "direct_without_client_id": true,
   "mitm": true,
   "ca_file": "/etc/rdgw-agent/ca.crt",
   "ca_key_file": "/etc/rdgw-agent/ca.key",
@@ -72,8 +84,10 @@ Example configuration file (command-line flags override fields with the same nam
 | `server_addr` | rdgw server plaintext HTTP proxy entry point (`-proxy-listen`) |
 | `socks5_addr` | rdgw server SOCKS5 address (`-socks5-listen`), used for bypass and plaintext CONNECT tunnels |
 | `proxy_token` | Caller token; in Kubernetes prefer injecting via `RDGW_PROXY_TOKEN` or `-proxy-token` |
-| `default_client_id` / `client_id_rules` | Ordered mapping from target host (exact, `*.suffix`, or CIDR) and optional path prefix to a regional client ID |
-| `bypass_hosts` | Host patterns that skip MITM and use SOCKS5 passthrough |
+| `default_client_id` / `client_id_rules` | Optional static fallback client ID (ordered host/path mapping) used before decryption (TLS/CONNECT), for `bypass_hosts`/SOCKS5, and when an application omits the header; omit entirely in the recommended header-driven setup |
+| `trust_client_id_header` | When `true`, a single valid `Rdgw-Client-Id` header from the application request takes precedence over static rules; duplicate or invalid values are rejected, not silently replaced |
+| `direct_without_client_id` | Transparent mode only: connect directly to the original destination (`SO_ORIG_DST`) when no valid client ID is present or the stream is non-HTTP, instead of returning 502/closing |
+| `bypass_hosts` | Host patterns that skip MITM; with a static client ID they use SOCKS5 passthrough, otherwise they connect directly to the original destination |
 | `mitm` | When `false`, all TLS traffic uses SOCKS5 and no CA is needed |
 | `ca_file` / `ca_key_file` | PEM certificate and private key of the self-signed MITM CA; `IsCA` must be true |
 | `auto_ca` / `ca_mirror_file` | When no CA is supplied, auto-generate an ECDSA P-256 self-signed CA and write its public certificate to `ca_mirror_file` for trust injection (development/testing only) |
@@ -81,6 +95,16 @@ Example configuration file (command-line flags override fields with the same nam
 | `response_header_timeout` / `dial_timeout` | Response header timeout and dial timeout to the server; default `120s` / `10s`; no overall request timeout is set so SSE/WS long connections keep working |
 
 `Rdgw-Client-Id` must be 1–128 bytes with no whitespace, control characters, or `/ \ ? #`, matching the server validation and the SOCKS5 username limit.
+
+### Routing semantics (transparent mode)
+
+With the configuration above, applications choose the target region per request via `Rdgw-Client-Id`, and both `default_client_id` and `client_id_rules` can be omitted:
+
+- Requests carrying a valid `Rdgw-Client-Id` are routed through rdgw. For HTTPS/WSS/SSE, the agent first terminates TLS with the injected CA, reads the decrypted header, then forwards with `Rdgw-Scheme: https|wss`.
+- Requests without a valid client ID (and non-HTTP byte streams such as databases or MQ) connect directly to the original destination obtained via `SO_ORIG_DST`, so no rdgw tunnel is used. For decrypted HTTPS the agent re-originates TLS to the real target, so the agent must trust the target's certificate and SNI must be present.
+- CONNECT, `bypass_hosts`, and `mitm: false` have no access to application headers; without static `default_client_id`/`client_id_rules` they also fall back to a direct TCP connection (bypassing SOCKS5). Explicit `proxy` mode still requires static client ID rules.
+- If `default_client_id` / `client_id_rules` are kept alongside `trust_client_id_header`, they only act as a fallback when the application omits the header and as the static client ID for pre-decryption, CONNECT, and SOCKS5 paths.
+- This fallback requires Linux iptables `REDIRECT` (`SO_ORIG_DST`), and agent traffic must remain excluded by UID to avoid loops.
 
 ## Explicit proxy mode (quick validation)
 
@@ -126,7 +150,13 @@ Mount the generated `rdgw-agent-ca` ConfigMap into application containers. Trust
 
 ### 2. Set up iptables redirection in a Pod InitContainer
 
-Give the agent container a fixed `runAsUser: 10001` so the InitContainer can exclude the agent's own outbound traffic by UID and avoid loops. Also exclude local cluster CIDRs (Pod CIDR and Service CIDR), the rdgw server address, loopback, and cloud metadata addresses. In-cluster dependencies such as databases, Kafka, and MQ then stay direct, and only traffic to non-local networks (other rdgw clients' internal networks) enters the agent:
+Give the agent container a fixed `runAsUser: 10001` so the InitContainer can exclude the agent's own outbound traffic by UID and avoid loops. Also exclude local cluster CIDRs (Pod CIDR and Service CIDR), the rdgw server address, loopback, and cloud metadata addresses. In-cluster dependencies such as databases, Kafka, and MQ then stay direct, and only traffic to non-local networks (other rdgw clients' internal networks) enters the agent.
+
+`/etc/rdgw-agent/agent.json` is not a file shipped in this repository. Save the JSON example from "Build and configuration" above as `agent.json` after adapting it to your environment (server address, CA paths, and any optional static/bypass rules), and mount it via a ConfigMap. Do not put `proxy_token` in the ConfigMap; inject it as an environment variable from a Secret as shown below. If `ca_file` / `ca_key_file` are configured, also mount the CA Secret into `/etc/rdgw-agent`:
+
+```bash
+kubectl -n <namespace> create configmap rdgw-agent-config --from-file=agent.json=./agent.json
+```
 
 ```yaml
 initContainers:
@@ -163,6 +193,10 @@ containers:
     volumeMounts:
       - name: agent-config
         mountPath: /etc/rdgw-agent
+volumes:
+  - name: agent-config
+    configMap:
+      name: rdgw-agent-config
 ```
 
 Notes:
@@ -177,8 +211,8 @@ Notes:
 
 ## Pinning, mTLS, and failure handling
 
-- **SSL Pinning**: dynamically issued leaf certificates cannot satisfy an application's public-key fingerprint check. Add the corresponding domains to `bypass_hosts` (supports `*.suffix` and CIDR); the agent then uses SOCKS5 passthrough so the real certificate reaches the application unchanged and pinning succeeds. For applications you control, you can instead pin the agent CA's SPKI SHA-256 hash (in Android `network_security_config.xml`, `<certificates src="@raw/agent_ca" overridePins="true"/>` bypasses pinning only for that CA).
-- **mTLS / generic TCP / SSH**: add the targets to `bypass_hosts` for SOCKS5 passthrough.
+- **SSL Pinning**: dynamically issued leaf certificates cannot satisfy an application's public-key fingerprint check. Add the corresponding domains to `bypass_hosts` (supports `*.suffix` and CIDR) so the agent skips MITM and the real certificate reaches the application unchanged. With a static `default_client_id`/`client_id_rules`, those targets go through SOCKS5 passthrough; without one, they connect directly to the original destination. For applications you control, you can instead pin the agent CA's SPKI SHA-256 hash (in Android `network_security_config.xml`, `<certificates src="@raw/agent_ca" overridePins="true"/>` bypasses pinning only for that CA).
+- **mTLS / generic TCP / SSH**: add the targets to `bypass_hosts`; they use SOCKS5 passthrough when a static client ID is configured, otherwise a direct TCP connection.
 - **Rollout advice**: start with full bypass, then move domains with no TLS failure logs to MITM + header-based routing one by one to benefit from `http.Transport` connection pooling.
 
 ## Concurrency and performance

@@ -148,7 +148,13 @@ func relayConnections(a, b io.ReadWriter) {
 
 func copyHalf(dst io.Writer, src io.Reader) {
 	_, _ = io.Copy(dst, src)
+	// 包装连接可能只暴露 net.Conn，没有 CloseWrite；此时关闭整条连接，
+	// 否则对端先关闭时本端会一直等待读取而挂起。
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
+		return
+	}
+	if c, ok := dst.(io.Closer); ok {
+		_ = c.Close()
 	}
 }

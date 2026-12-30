@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -22,11 +23,13 @@ const (
 
 // agent 持有到 rdgw server 的复用连接池、MITM CA 与并发闸门。
 type agent struct {
-	cfg        config
-	serverHost string
-	ca         *certAuthority
-	transport  *http.Transport
-	sem        chan struct{}
+	cfg             config
+	serverHost      string
+	ca              *certAuthority
+	transport       *http.Transport
+	sem             chan struct{}
+	dialTimeout     time.Duration
+	directTLSConfig *tls.Config // 直连兜底校验真实目标证书的可选配置，为空使用系统根证书
 }
 
 func newAgent(cfg config) (*agent, error) {
@@ -64,7 +67,7 @@ func newAgent(cfg config) (*agent, error) {
 		ResponseHeaderTimeout: headerTimeout,
 	}
 	transport.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
-	return &agent{cfg: cfg, serverHost: u.Host, ca: ca, transport: transport, sem: sem}, nil
+	return &agent{cfg: cfg, serverHost: u.Host, ca: ca, transport: transport, sem: sem, dialTimeout: dialTimeout}, nil
 }
 
 func (a *agent) close() {
@@ -79,6 +82,27 @@ func (a *agent) acquire() func() {
 	return func() { <-a.sem }
 }
 
+// resolveRequestClientID 决定单个 HTTP 请求走哪条 rdgw client 通道。
+// 开启 trust_client_id_header 时优先采用调用方提供的合法单值 Rdgw-Client-Id，
+// 缺失或非法才回退静态规则；占位 ID 表示只能直连，不允许发往 server。
+func (a *agent) resolveRequestClientID(hdr http.Header, host, path string) (string, bool) {
+	if a.cfg.TrustClientIDHeader {
+		values := hdr.Values(clientIDHeader)
+		if len(values) > 1 {
+			return "", false
+		}
+		if len(values) == 1 {
+			id := strings.TrimSpace(values[0])
+			return id, validClientID(id)
+		}
+	}
+	id, ok := a.cfg.resolveClientID(host, path)
+	if !ok || id == clientIDFromHeader {
+		return "", false
+	}
+	return id, true
+}
+
 // buildRequest 构造发往 rdgw server 明文代理入口的请求。
 // URL 只保留目标路径与查询串，client/scheme/host 全部通过路由头传递；
 // 四个入口头一律 Set 覆盖，避免调用方伪造或产生重复值（server 要求每头恰好一个值）。
@@ -87,9 +111,9 @@ func (a *agent) buildRequest(ctx context.Context, origScheme, origHost, path, ra
 	if hostOnly == "" {
 		return nil, "", errors.New("missing original host")
 	}
-	clientID, ok := a.cfg.resolveClientID(hostOnly, path)
+	clientID, ok := a.resolveRequestClientID(hdr, hostOnly, path)
 	if !ok {
-		return nil, "", fmt.Errorf("no rdgw client ID for host %q", hostOnly)
+		return nil, "", fmt.Errorf("no valid rdgw client ID for host %q", hostOnly)
 	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
@@ -273,27 +297,33 @@ func (a *agent) serveConnHTTP(conn net.Conn, br *bufio.Reader, defaultScheme, de
 		if err != nil {
 			return
 		}
-		origHost := req.Host
-		if origHost == "" {
-			origHost = defaultHost
-		}
-		scheme := defaultScheme
-		if scheme == "" {
-			scheme = "http"
-		}
-		resp, err := a.proxyRoundTrip(req.Context(), scheme, origHost, req.URL.Path, req.URL.RawPath, req.URL.RawQuery,
-			req.Method, req.Header, req.Body, req.ContentLength)
-		if err != nil {
-			_ = writeSimpleResponse(conn, http.StatusBadGateway, "rdgw proxy failed: "+err.Error())
-			return
-		}
-		done := writeResponseConn(conn, req.Header, resp)
-		closeBody := resp.Body.Close
-		_ = closeBody()
-		if done || req.Close {
+		if a.forwardOneHTTPRequest(conn, req, defaultScheme, defaultHost) {
 			return
 		}
 	}
+}
+
+// forwardOneHTTPRequest 转发单个已读出的 HTTP/1.1 请求，返回是否应结束连接。
+// 透明模式需要先读出首个请求判断 client ID，再决定走 rdgw 还是直连原目标。
+func (a *agent) forwardOneHTTPRequest(conn net.Conn, req *http.Request, defaultScheme, defaultHost string) bool {
+	origHost := req.Host
+	if origHost == "" {
+		origHost = defaultHost
+	}
+	scheme := defaultScheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	resp, err := a.proxyRoundTrip(req.Context(), scheme, origHost, req.URL.Path, req.URL.RawPath, req.URL.RawQuery,
+		req.Method, req.Header, req.Body, req.ContentLength)
+	if err != nil {
+		_ = writeSimpleResponse(conn, http.StatusBadGateway, "rdgw proxy failed: "+err.Error())
+		return true
+	}
+	done := writeResponseConn(conn, req.Header, resp)
+	closeBody := resp.Body.Close
+	_ = closeBody()
+	return done || req.Close
 }
 
 func writeResponseConn(conn net.Conn, origHdr http.Header, resp *http.Response) (upgrade bool) {
