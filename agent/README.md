@@ -1,20 +1,22 @@
 # rdgw side-agent
 
-面向已有 Kubernetes 应用的旁路代理：在 Pod 内拦截（或接管）业务容器发起的 HTTP / HTTPS / SSE / WS / WSS 请求，转换为 rdgw server 可识别的三头路由请求，由 rdgw 隧道转发到指定 client 所在区域的目标服务。业务容器无需修改代码或请求头。
+[中文](./README.zh.md) | English
 
-本目录是独立 Go 模块（仅使用标准库），不修改 rdgw 根模块的依赖；根 `README.md` 仅保留到本文的链接。
+A sidecar proxy for existing Kubernetes applications: it intercepts (or takes over) HTTP / HTTPS / SSE / WS / WSS requests issued by application containers inside a Pod, converts them into header-routed requests understood by the rdgw server, and lets the rdgw tunnel forward them to the target service in the region of a chosen client. Application containers need no code or header changes.
 
-## 工作方式
+This directory is a standalone Go module (standard library only); it does not modify the dependencies of the root rdgw module, and the root `README.md` only links to the documentation here.
 
-- **明文请求（http / ws / SSE）**：agent 把目标协议保留在 `Rdgw-Scheme`，目标 authority 放在 `Rdgw-Host`，区域 client ID 放在 `Rdgw-Client-Id`，调用方 token 放在 `X-Proxy-Token`；发往 rdgw server 的 URL 只保留原始路径与查询串，scheme 统一为 `http`。四个入口头均由 agent 强制覆盖为单值，防止业务伪造或重复值导致 server 400。
-- **TLS 请求（https / wss）**：默认由 agent 用自签 CA 按 SNI **动态签发**目标域名证书并终止第一段 TLS（叶子证书按 hostname 缓存复用，不需要预先枚举域名），解密后同样按三头路由转发；rdgw server 经隧道到 client 侧后按 `Rdgw-Scheme` 对真实目标发起第二段 TLS，默认校验证书（可用 server 的 `-upstream-ca-file` 补充内网 CA）。
-- **不可解密流量（证书锁定 pinning、mTLS、非 HTTP TCP、HTTP/3）**：命中 `bypass_hosts` 时不做 MITM，直接封装为 SOCKS5 发往 rdgw server 的 `-socks5-listen`（用户名 = client ID，密码 = 调用方 token），字节级透传，端到端 TLS 保持不变。
+## How it works
 
-server 端 `applyRewrite` 会剥离上述四个入口头，并按目标 scheme 重写 `X-Forwarded-Proto` / `X-Forwarded-Host`；业务的 `Authorization`、`Cookie`、`Origin`、`Upgrade`、`Sec-WebSocket-*` 头原样透传。
+- **Plaintext requests (http / ws / SSE)**: the agent keeps the original protocol in `Rdgw-Scheme`, the target authority in `Rdgw-Host`, the regional client ID in `Rdgw-Client-Id`, and the caller token in `X-Proxy-Token`. The URL sent to the rdgw server carries only the original path and query string, with `http` as its scheme. All four routing headers are forcibly overwritten with single values by the agent, preventing spoofing by the application or repeated values that would make the server return 400.
+- **TLS requests (https / wss)**: by default the agent terminates the first TLS hop using a self-signed CA that **dynamically issues** leaf certificates for the SNI hostname (leaf certificates are cached by hostname, so target domains do not need to be enumerated in advance), then forwards the decrypted request using the same header-based routing. The rdgw server opens the second TLS hop to the real target on the client side according to `Rdgw-Scheme`; certificate verification is enabled by default (use the server's `-upstream-ca-file` to trust an internal CA).
+- **Non-decryptable traffic (certificate pinning, mTLS, generic TCP, HTTP/3)**: when a target matches `bypass_hosts`, the agent skips MITM and encapsulates the raw byte stream in SOCKS5 to the rdgw server's `-socks5-listen` (username = client ID, password = caller token). Bytes are relayed unchanged and end-to-end TLS stays intact.
 
-## rdgw server 配置
+The server's `applyRewrite` strips the four routing headers and rewrites `X-Forwarded-Proto` / `X-Forwarded-Host` according to the target scheme; application headers such as `Authorization`, `Cookie`, `Origin`, `Upgrade`, and `Sec-WebSocket-*` are passed through unchanged.
 
-建议使用 split 模式，把公网 `/connect` 与仅供 Pod 访问的代理入口分开：
+## rdgw server configuration
+
+Split mode is recommended to keep the public `/connect` endpoint separate from the proxy entry points reachable only by Pods:
 
 ```bash
 ./server/server \
@@ -29,9 +31,9 @@ server 端 `applyRewrite` 会剥离上述四个入口头，并按目标 scheme �
   -socks5-limit 512
 ```
 
-`proxy-auth-file` 中的 token 即 agent 的 `proxy_token` / `RDGW_PROXY_TOKEN`，同时作为 SOCKS5 密码。client 侧在各区域运行 `./client/client` 连到 `/connect`。
+The token in `proxy-auth-file` is the agent's `proxy_token` / `RDGW_PROXY_TOKEN` and also serves as the SOCKS5 password. Run `./client/client` in each remote region to connect to `/connect`.
 
-## 构建与配置
+## Build and configuration
 
 ```bash
 cd agent
@@ -39,7 +41,7 @@ go test -race ./...
 go build -o rdgw-agent .
 ```
 
-配置文件示例（可用命令行参数覆盖同名字段）：
+Example configuration file (command-line flags override fields with the same names):
 
 ```json
 {
@@ -63,24 +65,24 @@ go build -o rdgw-agent .
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `listen` | agent 监听地址；`proxy` 模式为 HTTP 代理端口，`transparent` 模式为 iptables REDIRECT 目标端口 |
-| `mode` | `proxy`（配合 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 显式代理）或 `transparent`（透明拦截） |
-| `server_addr` | rdgw server 明文 HTTP 代理入口地址（`-proxy-listen`） |
-| `socks5_addr` | rdgw server SOCKS5 地址（`-socks5-listen`），用于 bypass 与 CONNECT 明文隧道 |
-| `proxy_token` | 调用方 token；K8s 中推荐通过环境变量 `RDGW_PROXY_TOKEN` 或 `-proxy-token` 注入 |
-| `default_client_id` / `client_id_rules` | 目标 host（精确、`*.后缀`、CIDR）与可选路径前缀到区域 client ID 的映射，按顺序匹配 |
-| `bypass_hosts` | 跳过 MITM、走 SOCKS5 透传的 host 模式 |
-| `mitm` | `false` 时所有 TLS 均走 SOCKS5；此时无需 CA |
-| `ca_file` / `ca_key_file` | 自签 MITM CA 的 PEM 证书与私钥；`IsCA` 必须为 true |
-| `auto_ca` / `ca_mirror_file` | 未提供 CA 时自动生成 ECDSA P-256 自签 CA，并把公钥证书写入 `ca_mirror_file` 供信任注入（开发与测试用） |
-| `max_concurrent` | agent 并发连接上限，0 表示不限；默认 1024 |
-| `response_header_timeout` / `dial_timeout` | 响应头超时与到 server 的拨号超时，默认 `120s` / `10s`；不设整体请求超时以保证 SSE/WS 长连接 |
+| `listen` | Agent listen address: HTTP proxy port in `proxy` mode, iptables REDIRECT target port in `transparent` mode |
+| `mode` | `proxy` (explicit proxy via `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) or `transparent` (transparent interception) |
+| `server_addr` | rdgw server plaintext HTTP proxy entry point (`-proxy-listen`) |
+| `socks5_addr` | rdgw server SOCKS5 address (`-socks5-listen`), used for bypass and plaintext CONNECT tunnels |
+| `proxy_token` | Caller token; in Kubernetes prefer injecting via `RDGW_PROXY_TOKEN` or `-proxy-token` |
+| `default_client_id` / `client_id_rules` | Ordered mapping from target host (exact, `*.suffix`, or CIDR) and optional path prefix to a regional client ID |
+| `bypass_hosts` | Host patterns that skip MITM and use SOCKS5 passthrough |
+| `mitm` | When `false`, all TLS traffic uses SOCKS5 and no CA is needed |
+| `ca_file` / `ca_key_file` | PEM certificate and private key of the self-signed MITM CA; `IsCA` must be true |
+| `auto_ca` / `ca_mirror_file` | When no CA is supplied, auto-generate an ECDSA P-256 self-signed CA and write its public certificate to `ca_mirror_file` for trust injection (development/testing only) |
+| `max_concurrent` | Upper bound on concurrent agent connections; `0` means unlimited; default 1024 |
+| `response_header_timeout` / `dial_timeout` | Response header timeout and dial timeout to the server; default `120s` / `10s`; no overall request timeout is set so SSE/WS long connections keep working |
 
-`Rdgw-Client-Id` 需为 1–128 字节、无空白/控制字符及 `/ \ ? #`，与 server 校验及 SOCKS5 用户名上限一致。
+`Rdgw-Client-Id` must be 1–128 bytes with no whitespace, control characters, or `/ \ ? #`, matching the server validation and the SOCKS5 username limit.
 
-## 显式代理模式（快速验证）
+## Explicit proxy mode (quick validation)
 
 ```bash
 ./rdgw-agent -config agent.json -mode proxy -listen 127.0.0.1:18080
@@ -88,13 +90,13 @@ export HTTP_PROXY=http://127.0.0.1:18080 HTTPS_PROXY=http://127.0.0.1:18080
 curl https://internal.example.com/api/status
 ```
 
-显式代理下，HTTPS/WSS 通过 `CONNECT` 获取目标域名；明文 HTTP/WS/SSE 直接改写为三头路由请求。该模式需应用遵循标准代理环境变量，无法覆盖不使用代理变量的客户端。
+In explicit proxy mode, HTTPS/WSS target hostnames are obtained from `CONNECT`, and plaintext HTTP/WS/SSE requests are rewritten directly into header-routed requests. Applications must honor the standard proxy environment variables; clients that ignore them are not covered.
 
-## Kubernetes 透明拦截部署
+## Kubernetes transparent interception deployment
 
-### 1. 注入 MITM CA 信任
+### 1. Inject trust for the MITM CA
 
-用 cert-manager 生成自签 CA（私钥放 agent Secret，公钥证书放信任源 Secret），再由 trust-manager 分发给需要代理的命名空间：
+Generate a self-signed CA with cert-manager (private key in an agent Secret, public certificate in a trust-source Secret), then distribute it to the namespaces that need proxying with trust-manager:
 
 ```yaml
 apiVersion: trust.cert-manager.io/v1alpha1
@@ -115,16 +117,16 @@ spec:
         rdgw-agent-inject: "true"
 ```
 
-业务容器挂载生成的 `rdgw-agent-ca` ConfigMap；不同运行时读取信任库的位置不同，需按需补环境变量：
+Mount the generated `rdgw-agent-ca` ConfigMap into application containers. Trust-store locations vary by runtime, so add the corresponding environment variables as needed:
 
-- 系统 / Go：`/etc/ssl/certs/ca-certificates.crt`，Go 可设 `SSL_CERT_FILE`
-- Java：`trust-manager` 的 `additionalFormats.jks` 生成 trustStore，设 `JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=...`
-- Node.js：`NODE_EXTRA_CA_CERTS`
-- Python certifi：`REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`
+- System / Go: `/etc/ssl/certs/ca-certificates.crt`; Go also honors `SSL_CERT_FILE`
+- Java: generate a trustStore with trust-manager's `additionalFormats.jks` and set `JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=...`
+- Node.js: `NODE_EXTRA_CA_CERTS`
+- Python certifi: `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`
 
-### 2. Pod 内 InitContainer 设置 iptables 重定向
+### 2. Set up iptables redirection in a Pod InitContainer
 
-为 agent 容器设置固定 `runAsUser: 10001`，使 InitContainer 可以按 UID 排除 agent 自身出站，避免回环；同时排除本地集群网段（Pod CIDR 与 Service CIDR）、rdgw server 地址、loopback 与云元数据地址。这样数据库、Kafka、MQ 等集群内依赖按本地网段直连，只有访问其他 rdgw client 内网（非本地网段）的流量才进入 agent：
+Give the agent container a fixed `runAsUser: 10001` so the InitContainer can exclude the agent's own outbound traffic by UID and avoid loops. Also exclude local cluster CIDRs (Pod CIDR and Service CIDR), the rdgw server address, loopback, and cloud metadata addresses. In-cluster dependencies such as databases, Kafka, and MQ then stay direct, and only traffic to non-local networks (other rdgw clients' internal networks) enters the agent:
 
 ```yaml
 initContainers:
@@ -163,37 +165,37 @@ containers:
         mountPath: /etc/rdgw-agent
 ```
 
-要点：
+Notes:
 
-- Pod 内容器共享 network namespace，因此一条 OUTPUT 规则即可覆盖同 Pod 所有业务容器的出站 TCP。
-- `10.233.0.0/16` 与 `10.96.0.0/12` 分别示例 Pod CIDR 与 Service ClusterIP CIDR，需替换为实际集群网段（Headless Service 解析为 Pod IP，由 Pod CIDR 覆盖；ClusterIP 由 Service CIDR 覆盖）。同时排除两者可避免 kube-proxy 在 `nat/OUTPUT` 先将 ClusterIP DNAT 为 Pod IP 导致按 Service CIDR 匹配失效。集群节点 IP 网段如需直连也应一并 `RETURN`。
-- **网段不重叠是前提**：server 侧 K8s 的 Pod/Service CIDR 不得与任何 rdgw client 内网网段重叠，否则访问该 client 的目标 IP 会被本地网段规则放行、无法进入 agent；地址规划阶段应为 server 侧分配独立网段。
-- `REDIRECT` 在 Linux 下由 agent 通过 `SO_ORIG_DST` 读取原始目的 IP:Port，避免非 443 端口被误判；非 Linux 平台回退到 `SNI:443`。
-- UDP（DNS）、ICMP、Unix domain socket、HTTP/3（QUIC/UDP 443）不受 TCP 重定向影响。
-- `PodSecurity restricted` 会禁止 `NET_ADMIN`；此时可改用 Istio CNI / Cilium 在节点侧完成重定向，或只采用显式代理模式。
-- 同一 netns 内具备 `CAP_NET_ADMIN` 的容器可自行删除规则，因此不要把 sidecar 拦截当作强安全边界，应配合 `NetworkPolicy` 限制出站。
+- Containers in a Pod share a network namespace, so one `OUTPUT` rule covers outbound TCP from all application containers in that Pod.
+- `10.233.0.0/16` and `10.96.0.0/12` are example Pod CIDR and Service ClusterIP CIDR; replace them with your actual cluster CIDRs (Headless Services resolve to Pod IPs, covered by Pod CIDR; ClusterIPs are covered by Service CIDR). Excluding both avoids the ordering pitfall where kube-proxy DNATs a ClusterIP to a Pod IP in `nat/OUTPUT` before the Service CIDR match. Add a `RETURN` for the node IP range as well if direct access to nodes is needed.
+- **Non-overlapping CIDRs are a prerequisite**: the server-side Kubernetes Pod/Service CIDRs must not overlap any rdgw client's internal network. Otherwise, IPs in that client network are let through by the local CIDR rules and never reach the agent. Allocate a dedicated range for the server side during address planning.
+- With `REDIRECT`, the agent reads the original destination `IP:Port` via `SO_ORIG_DST` on Linux, avoiding misclassification of non-443 ports; non-Linux platforms fall back to `SNI:443`.
+- UDP (DNS), ICMP, Unix domain sockets, and HTTP/3 (QUIC/UDP 443) are unaffected by TCP redirection.
+- `PodSecurity restricted` forbids `NET_ADMIN`; in that case perform redirection at the node level with Istio CNI / Cilium, or use explicit proxy mode only.
+- Any container in the same netns with `CAP_NET_ADMIN` can delete these rules, so do not treat sidecar interception as a strong security boundary; combine it with `NetworkPolicy` to restrict egress.
 
-## pinning、mTLS 与失败处理
+## Pinning, mTLS, and failure handling
 
-- **证书锁定（SSL Pinning）**：动态签发的叶子证书无法通过应用内的公钥指纹校验。把对应域名加入 `bypass_hosts`（支持 `*.suffix` 与 CIDR），agent 将走 SOCKS5 透传，真实证书原样返回，pin 校验通过。自建应用也可把 pin 改为 agent CA 的 SPKI SHA-256 哈希（Android `network_security_config.xml` 中 `<certificates src="@raw/agent_ca" overridePins="true"/>` 可仅对该 CA 跳过 pinning）。
-- **mTLS / 通用 TCP / SSH**：加入 `bypass_hosts` 走 SOCKS5 透传。
-- **灰度建议**：先全量 bypass，逐个把无 TLS 失败日志的域名切到 MITM + 三头路由，以复用 `http.Transport` 连接池。
+- **SSL Pinning**: dynamically issued leaf certificates cannot satisfy an application's public-key fingerprint check. Add the corresponding domains to `bypass_hosts` (supports `*.suffix` and CIDR); the agent then uses SOCKS5 passthrough so the real certificate reaches the application unchanged and pinning succeeds. For applications you control, you can instead pin the agent CA's SPKI SHA-256 hash (in Android `network_security_config.xml`, `<certificates src="@raw/agent_ca" overridePins="true"/>` bypasses pinning only for that CA).
+- **mTLS / generic TCP / SSH**: add the targets to `bypass_hosts` for SOCKS5 passthrough.
+- **Rollout advice**: start with full bypass, then move domains with no TLS failure logs to MITM + header-based routing one by one to benefit from `http.Transport` connection pooling.
 
-## 并发与性能
+## Concurrency and performance
 
-- MITM 叶子证书按 host 缓存，避免每次握手重新签发密钥；高并发下应调大 server 的 `-http-proxy-limit`（默认 256）与 `-socks5-limit`（默认 32，0 为不限）。
-- SOCKS5 无连接复用、每条连接常驻两个转发 goroutine，且长连接持续占用 `-socks5-limit` 名额；该上限应按「同时在线连接数」而非 QPS 估算。
-- 单个 rdgw client 与某个 server 实例之间复用一条 WS 隧道，所有虚拟连接共享该 TCP 连接；高并发场景应按区域部署多个 server 实例、让 client 分别接入，agent 侧按目标分发到不同 `server_addr`（当前配置文件为单 server 地址，多实例分发需在部署层用多个 Pod/配置分片实现）。
-- SSE 依赖响应逐块 flush；若 SSE 心跳间隔较长，需调大 server 的 `-http-idle-timeout`（默认 60s）或设为 0。WS 的 `101 Switching Protocols` 不受响应体空闲超时影响。
+- MITM leaf certificates are cached by host so keys are not regenerated on every handshake; under high concurrency, raise the server's `-http-proxy-limit` (default 256) and `-socks5-limit` (default 32, `0` for unlimited).
+- SOCKS5 does not reuse connections: each connection keeps two relay goroutines and long-lived connections continuously occupy a `-socks5-limit` slot. Size this limit by concurrent online connections rather than QPS.
+- A single rdgw client reuses one WS tunnel to a given server instance, and all virtual connections share that TCP connection. For high concurrency, deploy multiple server instances per region with their respective clients, and distribute traffic across `server_addr` values on the agent side (the current config file holds a single server address, so multi-instance distribution must be done at the deployment layer with separate Pods/config shards).
+- SSE relies on chunked response flushing; if SSE heartbeats are infrequent, raise the server's `-http-idle-timeout` (default 60s) or set it to `0`. WS `101 Switching Protocols` is exempt from the response body idle timeout.
 
-## 安全注意事项
+## Security considerations
 
-- `X-Proxy-Token` 与 MITM CA 私钥属于高敏感凭据，应只存于 K8s Secret；持有 CA 私钥可解密所有信任该 CA 的 Pod 流量。
-- CA 信任注入范围建议通过 `namespaceSelector` 限制到需要代理的命名空间。
-- rdgw server 的 `-proxy-listen` 与 `-socks5-listen` 应仅对 Pod 侧内网开放，`/connect` 才暴露公网，并启用 `-client-auth-file` 与 `-proxy-auth-file`。
-- agent 不会记录 `X-Proxy-Token`、`Authorization`、`Cookie` 等敏感头。
+- `X-Proxy-Token` and the MITM CA private key are highly sensitive credentials and should live only in Kubernetes Secrets; anyone holding the CA private key can decrypt all traffic from Pods that trust it.
+- Restrict CA trust injection with `namespaceSelector` to only the namespaces that need proxying.
+- Expose the rdgw server's `-proxy-listen` and `-socks5-listen` only to the Pod-side internal network; expose `/connect` to the public internet with `-client-auth-file` and `-proxy-auth-file` enabled.
+- The agent does not log sensitive headers such as `X-Proxy-Token`, `Authorization`, or `Cookie`.
 
-## 测试
+## Tests
 
 ```bash
 cd agent
@@ -201,4 +203,4 @@ go vet ./...
 go test -race -count=1 ./...
 ```
 
-测试内嵌了一个模拟 rdgw 三头路由与 SOCKS5 入口的 fake server，覆盖头注入与防伪造、HTTPS 动态签发 MITM、证书锁定 bypass 走 SOCKS5、WS/WSS 升级、SSE 流式转发以及透明模式明文/TLS 识别。
+The tests embed a fake server emulating rdgw's header-based routing and SOCKS5 entry point, covering header injection and anti-spoofing, HTTPS dynamic certificate MITM, pinning bypass via SOCKS5, WS/WSS upgrades, SSE streaming, and plaintext/TLS detection in transparent mode.
