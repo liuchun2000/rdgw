@@ -961,6 +961,10 @@ mvn compile exec:java -Dexec.mainClass=com.liuchun2000.rdgw.examples.SimpleExamp
   in split mode it is available on `-proxy-listen`, while single mode shares
   `-listen`.
 
+# Kubernetes side-agent
+
+See [agent/README.md](./agent/README.md).
+
 # Versioning
 
 See [VERSION.md](VERSION.md).
