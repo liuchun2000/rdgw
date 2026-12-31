@@ -83,7 +83,7 @@ Example configuration file (command-line flags override fields with the same nam
 | `mode` | `proxy` (explicit proxy via `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) or `transparent` (transparent interception) |
 | `server_addr` | rdgw server plaintext HTTP proxy entry point (`-proxy-listen`) |
 | `socks5_addr` | rdgw server SOCKS5 address (`-socks5-listen`), used for bypass and plaintext CONNECT tunnels |
-| `proxy_token` | Caller token; in Kubernetes prefer injecting via `RDGW_PROXY_TOKEN` or `-proxy-token` |
+| `proxy_token` | Caller token (1–128 bytes, matching the SOCKS5 password limit); in Kubernetes prefer injecting via `RDGW_PROXY_TOKEN` or `-proxy-token` |
 | `default_client_id` / `client_id_rules` | Optional static fallback client ID (ordered host/path mapping) used before decryption (TLS/CONNECT), for `bypass_hosts`/SOCKS5, and when an application omits the header; omit entirely in the recommended header-driven setup |
 | `trust_client_id_header` | When `true`, a single valid `Rdgw-Client-Id` header from the application request takes precedence over static rules; duplicate or invalid values are rejected, not silently replaced |
 | `direct_without_client_id` | Transparent mode only: connect directly to the original destination (`SO_ORIG_DST`) when no valid client ID is present or the stream is non-HTTP, instead of returning 502/closing |

@@ -92,8 +92,7 @@ func (a *agent) resolveRequestClientID(hdr http.Header, host, path string) (stri
 			return "", false
 		}
 		if len(values) == 1 {
-			id := strings.TrimSpace(values[0])
-			return id, validClientID(id)
+			return values[0], validClientID(values[0])
 		}
 	}
 	id, ok := a.cfg.resolveClientID(host, path)

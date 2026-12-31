@@ -83,7 +83,7 @@ docker run --rm -p 18080:18080 \
 | `mode` | `proxy`（配合 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 显式代理）或 `transparent`（透明拦截） |
 | `server_addr` | rdgw server 明文 HTTP 代理入口地址（`-proxy-listen`） |
 | `socks5_addr` | rdgw server SOCKS5 地址（`-socks5-listen`），用于 bypass 与 CONNECT 明文隧道 |
-| `proxy_token` | 调用方 token；K8s 中推荐通过环境变量 `RDGW_PROXY_TOKEN` 或 `-proxy-token` 注入 |
+| `proxy_token` | 调用方 token（1–128 字节，与 SOCKS5 密码上限一致）；K8s 中推荐通过环境变量 `RDGW_PROXY_TOKEN` 或 `-proxy-token` 注入 |
 | `default_client_id` / `client_id_rules` | 可选的静态兜底 client ID（按 host 精确/`*.后缀`/CIDR 与可选路径前缀顺序匹配），用于解密前、CONNECT、`bypass_hosts`/SOCKS5 路径以及应用未带请求头时；推荐的应用头驱动配置可完全省略 |
 | `trust_client_id_header` | 为 `true` 时优先采用应用请求中的单个合法 `Rdgw-Client-Id`，静态规则只作回退；重复或非法值直接拒绝，不静默替换 |
 | `direct_without_client_id` | 仅透明模式：未带合法 client ID 或流量非 HTTP 时，按 `SO_ORIG_DST` 直连原始目的，而不是返回 502/关闭连接 |

@@ -8,30 +8,51 @@ import (
 	"io"
 )
 
-// readClientHello 从连接中读取首个 TLS ClientHello 记录并返回 SNI。
-// 返回的 consumed 是已从 br 消费的字节，调用方在切换 TLS 或透传时需要先回放这些字节。
+const maxClientHelloSize = 64 * 1024
+
+// readClientHello 逐 record 读取首个完整 ClientHello 握手消息并返回 SNI。
+// 握手消息允许跨多个 TLS record；consumed 为所有已消费的原始字节，
+// 调用方在切换 TLS 或透传时必须完整回放，且解析失败时同样返回以便原样兜底。
 func readClientHello(br *bufio.Reader) (string, []byte, error) {
-	header := make([]byte, 5)
-	if _, err := io.ReadFull(br, header); err != nil {
-		return "", nil, err
+	var consumed []byte
+	var handshake []byte
+	for {
+		header := make([]byte, 5)
+		if _, err := io.ReadFull(br, header); err != nil {
+			return "", consumed, err
+		}
+		if header[0] != 0x16 || header[1] != 0x03 {
+			return "", consumed, errors.New("not a TLS handshake record")
+		}
+		recLen := int(binary.BigEndian.Uint16(header[3:5]))
+		if recLen == 0 || recLen > 64*1024 {
+			return "", consumed, fmt.Errorf("invalid TLS record length %d", recLen)
+		}
+		if len(handshake)+recLen > maxClientHelloSize {
+			return "", consumed, errors.New("ClientHello too large")
+		}
+		record := make([]byte, 5+recLen)
+		copy(record, header)
+		if _, err := io.ReadFull(br, record[5:]); err != nil {
+			return "", consumed, err
+		}
+		consumed = append(consumed, record...)
+		if len(handshake) == 0 && record[5] != 0x01 {
+			return "", consumed, errors.New("first TLS handshake message is not ClientHello")
+		}
+		handshake = append(handshake, record[5:]...)
+		if len(handshake) < 4 {
+			continue
+		}
+		msgLen := int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+		if msgLen < 2 || 4+msgLen > maxClientHelloSize {
+			return "", consumed, fmt.Errorf("invalid ClientHello length %d", msgLen)
+		}
+		if len(handshake) >= 4+msgLen {
+			sni, err := parseSNI(handshake[4 : 4+msgLen])
+			return sni, consumed, err
+		}
 	}
-	if header[0] != 0x16 || header[1] != 0x03 {
-		return "", nil, errors.New("not a TLS handshake record")
-	}
-	recLen := int(binary.BigEndian.Uint16(header[3:5]))
-	if recLen < 4 || recLen > 64*1024 {
-		return "", nil, fmt.Errorf("invalid TLS record length %d", recLen)
-	}
-	record := make([]byte, 5+recLen)
-	copy(record, header)
-	if _, err := io.ReadFull(br, record[5:]); err != nil {
-		return "", nil, err
-	}
-	if record[5] != 0x01 {
-		return "", nil, errors.New("first TLS handshake message is not ClientHello")
-	}
-	sni, err := parseSNI(record[9:])
-	return sni, record, err
 }
 
 // parseSNI 解析 ClientHello 主体中的 server_name 扩展；缺失 SNI 时返回空字符串而非错误。

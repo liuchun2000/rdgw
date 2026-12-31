@@ -168,6 +168,10 @@ func (c config) validate() error {
 	if c.ProxyToken == "" {
 		return errors.New("proxy_token is required")
 	}
+	// SOCKS5 认证密码上限为 128 字节，与 server/rawtcp.go 一致，避免 HTTP 正常而 SOCKS5 认证失败。
+	if len(c.ProxyToken) > maxSOCKS5CredentialLen {
+		return fmt.Errorf("proxy_token must be at most %d bytes", maxSOCKS5CredentialLen)
+	}
 	u, err := url.Parse(c.ServerAddr)
 	if err != nil || u.Scheme != "http" || u.Host == "" {
 		return fmt.Errorf("server_addr must be an http URL, got %q", c.ServerAddr)
@@ -178,8 +182,8 @@ func (c config) validate() error {
 	if _, _, err := net.SplitHostPort(c.SOCKS5Addr); err != nil {
 		return fmt.Errorf("invalid socks5_addr %q: %w", c.SOCKS5Addr, err)
 	}
-	// 信任调用方 Rdgw-Client-Id 时允许不配静态规则；但 CONNECT 与 TLS 透明拦截
-	// 在解密前看不到应用请求头，这类流量需要静态规则或直连兜底。
+	// 信任调用方 Rdgw-Client-Id 时透明模式允许不配静态规则；但 CONNECT 与 TLS
+	// 解密前看不到应用请求头，且 proxy 模式始终需要静态规则完成 CONNECT 路由。
 	if !c.TrustClientIDHeader && !c.hasStaticClientID() {
 		return errors.New("default_client_id or client_id_rules is required (unless trust_client_id_header is true)")
 	}
@@ -225,10 +229,13 @@ func (c config) validate() error {
 	return nil
 }
 
+// maxSOCKS5CredentialLen 是 rdgw server SOCKS5 用户名与密码的最大长度（server/rawtcp.go）。
+const maxSOCKS5CredentialLen = 128
+
 // validClientID 与 rdgw server 的 validProxyClientID 保持一致，
-// 同时匹配 SOCKS5 用户名 128 字节上限，使同一 client ID 在两条通道通用。
+// 同时匹配 SOCKS5 用户名长度上限，使同一 client ID 在两条通道通用。
 func validClientID(id string) bool {
-	if id == "" || len(id) > 128 {
+	if id == "" || len(id) > maxSOCKS5CredentialLen {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
@@ -240,7 +247,7 @@ func validClientID(id string) bool {
 	return true
 }
 
-// parseHostPattern 支持精确主机、*.后缀 与 CIDR 三种形式，统一忽略端口。
+// parseHostPattern 支持精确主机、*.后缀 与 CIDR 三种形式，统一忽略可选端口。
 func parseHostPattern(pattern string) (string, string, bool) {
 	p := strings.TrimSpace(pattern)
 	if p == "" {
@@ -249,14 +256,18 @@ func parseHostPattern(pattern string) (string, string, bool) {
 	if _, ipNet, err := net.ParseCIDR(p); err == nil {
 		return "cidr", ipNet.String(), true
 	}
-	if strings.HasPrefix(p, "*.") && len(p) > 2 {
-		return "suffix", strings.ToLower(strings.TrimSuffix(p[2:], ".")), true
-	}
 	host := p
 	if h, _, err := net.SplitHostPort(p); err == nil {
 		host = h
 	}
 	host = strings.ToLower(strings.Trim(host, "[]"))
+	if strings.HasPrefix(host, "*.") && len(host) > 2 {
+		suffix := strings.TrimSuffix(host[2:], ".")
+		if suffix == "" || strings.ContainsAny(suffix, "/\\ \t\r\n:") {
+			return "", "", false
+		}
+		return "suffix", suffix, true
+	}
 	if host == "" || strings.ContainsAny(host, "/\\ \t\r\n") {
 		return "", "", false
 	}
@@ -268,11 +279,16 @@ func matchHostPattern(pattern, host string) bool {
 	if !ok {
 		return false
 	}
-	h := strings.ToLower(host)
-	if hIndex := strings.IndexByte(h, ':'); hIndex >= 0 && strings.Count(h, ":") == 1 {
-		h = h[:hIndex]
+	h := strings.ToLower(strings.TrimSpace(host))
+	if strings.HasPrefix(h, "[") {
+		// 带方括号的 IPv6 可附端口，需先按 host:port 拆分再去掉方括号。
+		if hostPart, _, err := net.SplitHostPort(h); err == nil {
+			h = hostPart
+		}
+		h = strings.Trim(h, "[]")
+	} else if strings.Count(h, ":") == 1 {
+		h = h[:strings.IndexByte(h, ':')]
 	}
-	h = strings.Trim(h, "[]")
 	switch kind {
 	case "cidr":
 		_, ipNet, _ := net.ParseCIDR(value)

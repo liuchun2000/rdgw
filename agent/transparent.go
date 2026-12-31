@@ -111,6 +111,10 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 
 	sni, consumed, err := readClientHello(br)
 	if err != nil {
+		// 分片或格式异常的 ClientHello 无法提取 SNI；开启直连兜底时按原始目的原样透传已读字节。
+		if a.cfg.DirectWithoutClientID {
+			_ = a.dialDirectRaw(ctx, origDst, conn, br, consumed)
+		}
 		return
 	}
 	fallback := origDst

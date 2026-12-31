@@ -3,14 +3,17 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"syscall"
 	"unsafe"
 )
 
 const (
-	solIP         = 0
-	soOriginalDst = 80 // SO_ORIG_DST，仅用于 iptables REDIRECT 场景
+	solIP           = 0
+	solIPv6         = 41
+	soOriginalDst   = 80 // SO_ORIG_DST，用于 IPv4 iptables REDIRECT
+	ip6tOriginalDst = 80 // IP6T_SO_ORIGINAL_DST，用于 IPv6 ip6tables REDIRECT
 )
 
 type rawSockaddrInet6 struct {
@@ -21,8 +24,11 @@ type rawSockaddrInet6 struct {
 	Scopeid  uint32
 }
 
+// ntohs 将网络字节序端口转换为当前主机字节序。
 func ntohs(v uint16) uint16 {
-	return (v >> 8) | (v << 8)
+	var b [2]byte
+	binary.NativeEndian.PutUint16(b[:], v)
+	return binary.BigEndian.Uint16(b[:])
 }
 
 // originalDst 通过 SO_ORIG_DST 获取 iptables REDIRECT 前的目标 IP:Port。
@@ -48,7 +54,7 @@ func originalDst(c net.Conn) (string, bool) {
 		}
 		var sa6 rawSockaddrInet6
 		l6 := uint32(unsafe.Sizeof(sa6))
-		_, _, errno = syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, solIP, soOriginalDst,
+		_, _, errno = syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, solIPv6, ip6tOriginalDst,
 			uintptr(unsafe.Pointer(&sa6)), uintptr(unsafe.Pointer(&l6)), 0)
 		if errno == 0 {
 			result = net.JoinHostPort(net.IP(sa6.Addr[:]).String(), itoa(int(ntohs(sa6.Port))))
