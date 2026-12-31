@@ -148,13 +148,13 @@ spec:
 - Node.js：`NODE_EXTRA_CA_CERTS`
 - Python certifi：`REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`
 
-若集群未部署 cert-manager / trust-manager，可在 InitContainer 末尾合并 CA bundle 并通过覆盖挂载让业务容器默认信任，见「3. 用 InitContainer 完成 CA 合并与覆盖绑定」。
+若集群未部署 cert-manager / trust-manager，InitContainer 会合并 CA bundle 并通过覆盖挂载让业务容器默认信任，见第 2 节示例与第 3 节说明。
 
-### 2. Pod 内 InitContainer 设置 iptables 重定向
+### 2. Pod 内 InitContainer 设置 iptables 重定向与 CA bundle
 
 为 agent 容器设置固定 `runAsUser: 10001`，使 InitContainer 可以按 UID 排除 agent 自身出站，避免回环；同时排除本地集群网段（Pod CIDR 与 Service CIDR）、rdgw server 地址、loopback 与云元数据地址。这样数据库、Kafka、MQ 等集群内依赖按本地网段直连，只有访问其他 rdgw client 内网（非本地网段）的流量才进入 agent。
 
-`/etc/rdgw-agent/agent.json` 需要由前面「构建与配置」中的 JSON 示例按实际环境（server 地址、CA 路径以及可选的静态/bypass 规则）保存为 `agent.json` 后，用 ConfigMap 挂载进来；`proxy_token` 不要写进 ConfigMap，按如下方式通过 Secret 注入环境变量。若配置中指定了 `ca_file` / `ca_key_file`，还需把 CA Secret 一并挂载到 `/etc/rdgw-agent`：
+`/etc/rdgw-agent/agent.json` 需要由前面「构建与配置」中的 JSON 示例按实际环境（server 地址、CA 路径以及可选的静态/bypass 规则）保存为 `agent.json` 后，用 ConfigMap 挂载进来；`proxy_token` 不要写进 ConfigMap，按如下方式通过 Secret 注入环境变量。InitContainer 同时会把 agent MITM CA 合并成 bundle 写入共享 `emptyDir`，供业务容器挂载；这要求使用固定的 `ca_file` / `ca_key_file`（不能用 `auto_ca`），并把 CA Secret 挂给 agent 容器、把对应的公钥证书挂给 InitContainer：
 
 ```bash
 kubectl -n <namespace> create configmap rdgw-agent-config --from-file=agent.json=./agent.json
@@ -187,6 +187,13 @@ initContainers:
         iptables -t nat -C POSTROUTING -j RETURN 2>/dev/null || \
           iptables -t nat -A POSTROUTING -j RETURN
         iptables -t nat -A RDGW_AGENT -p tcp -j REDIRECT --to-ports 18080
+        cat /etc/ssl/certs/ca-certificates.crt /rdgw-ca/ca.crt > /ca-bundle/ca-certificates.crt
+    volumeMounts:
+      - name: agent-ca-public
+        mountPath: /rdgw-ca
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
 containers:
   - name: rdgw-agent
     image: your-registry/rdgw-agent:latest
@@ -199,13 +206,46 @@ containers:
           secretKeyRef:
             name: rdgw-agent-token
             key: token
+      - name: SSL_CERT_FILE
+        value: /ca-bundle/ca-certificates.crt
     volumeMounts:
       - name: agent-config
+        mountPath: /etc/rdgw-agent/agent.json
+        subPath: agent.json
+        readOnly: true
+      - name: agent-ca
         mountPath: /etc/rdgw-agent
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
+        readOnly: true
+  - name: app
+    image: your-registry/your-app:latest
+    volumeMounts:
+      - name: ca-bundle
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+        readOnly: true
+    # 使用独立信任库的运行时可指向同一 bundle：
+    # env:
+    #   - name: NODE_EXTRA_CA_CERTS       # Node.js
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: REQUESTS_CA_BUNDLE        # Python requests / certifi
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: SSL_CERT_FILE             # Go / 基于 OpenSSL 的客户端
+    #     value: /etc/ssl/certs/ca-certificates.crt
 volumes:
   - name: agent-config
     configMap:
       name: rdgw-agent-config
+  - name: agent-ca
+    secret:
+      secretName: rdgw-agent-ca   # 含 ca.crt 与 ca.key，对应 agent.json 中的 ca_file / ca_key_file
+  - name: agent-ca-public
+    secret:
+      secretName: rdgw-agent-ca-public   # 含 ca.crt，与 rdgw-agent-ca 中的公钥证书一致
+  - name: ca-bundle
+    emptyDir: {}
 ```
 
 要点：
@@ -218,47 +258,18 @@ volumes:
 - UDP（DNS）、ICMP、Unix domain socket、HTTP/3（QUIC/UDP 443）不受 TCP 重定向影响。
 - `PodSecurity restricted` 会禁止 `NET_ADMIN`；此时可改用 Istio CNI / Cilium 在节点侧完成重定向，或只采用显式代理模式。
 - 同一 netns 内具备 `CAP_NET_ADMIN` 的容器可自行删除规则，因此不要把 sidecar 拦截当作强安全边界，应配合 `NetworkPolicy` 限制出站。
+- InitContainer 在 iptables 规则之后追加 CA 合并命令，并把结果写入共享的 `ca-bundle` 卷；信任库细节与注意事项见第 3 节。
 
-### 3. 用 InitContainer 完成 CA 合并与覆盖绑定（不依赖 trust-manager）
+### 3. InitContainer 证书注入说明（不依赖 trust-manager）
 
-在第 2 节 InitContainer 的 iptables 规则末尾追加 CA 合并，并把结果通过卷挂载覆盖业务容器的默认信任库。以下为相对第 2 节新增的部分：
-
-```yaml
-initContainers:
-  - name: rdgw-agent-iptables
-    # securityContext / command 与第 2 节相同，iptables 规则保持不变，末尾追加：
-    args:
-      - |
-        # 保留第 2 节的全部 iptables 规则，在其后追加下面这一行
-        cat /etc/ssl/certs/ca-certificates.crt /rdgw-ca/ca.crt > /ca-bundle/ca-certificates.crt
-    volumeMounts:
-      - name: agent-ca-public
-        mountPath: /rdgw-ca
-        readOnly: true
-      - name: ca-bundle
-        mountPath: /ca-bundle
-containers:
-  - name: <业务容器>
-    volumeMounts:
-      - name: ca-bundle
-        mountPath: /etc/ssl/certs/ca-certificates.crt
-        subPath: ca-certificates.crt
-        readOnly: true
-volumes:
-  - name: agent-ca-public
-    secret:
-      secretName: rdgw-agent-ca-public   # 含 ca.crt，与 agent.json 中 ca_file 指向的公钥证书一致
-  - name: ca-bundle
-    emptyDir: {}
-```
-
-**证书覆盖绑定的作用**：curl/OpenSSL 等默认从 `/etc/ssl/certs/ca-certificates.crt` 加载信任锚点；用 `subPath` 把合并后的 bundle（InitContainer 系统 CA + agent MITM CA）挂载到该路径，业务容器内所有进程就默认信任 agent 的 MITM CA，访问 `https://...` 时无需 `--cacert` 或 `CURL_CA_BUNDLE`/`SSL_CERT_FILE` 等环境变量，且只覆盖这一个文件，不影响 `/etc/ssl/certs` 下的哈希链接。
+第 2 节示例中，InitContainer 用 `alpine:3.20` 的系统 CA 与 `/rdgw-ca/ca.crt` 合并生成 `/ca-bundle/ca-certificates.crt`，业务容器通过 `subPath` 将其覆盖挂载到 `/etc/ssl/certs/ca-certificates.crt`。curl/OpenSSL 等默认从该文件加载信任锚点，因此业务容器内所有进程默认信任 agent 的 MITM CA，访问 `https://...` 时无需 `--cacert` 或 `CURL_CA_BUNDLE`/`SSL_CERT_FILE` 等环境变量；只覆盖这一个文件，不影响 `/etc/ssl/certs` 下的哈希链接。
 
 要点：
 
 - InitContainer 与业务容器不共享 rootfs，必须在 InitContainer 中把合并结果写到共享 `emptyDir`，再由业务容器挂载；直接在 InitContainer 里改 `/etc/ssl/certs/ca-certificates.crt` 对业务容器无效。
 - InitContainer 先于 agent 启动，此时 `auto_ca` 的 `ca_mirror_file` 尚未生成，因此该方案必须使用固定的 `ca_file` / `ca_key_file`，并把同一 CA 的公钥证书挂给 InitContainer；`auto_ca` 每次启动都会重建 CA，会导致已注入的信任失效。
 - bundle 中的系统 CA 来自 InitContainer 镜像（`alpine:3.20`）；业务镜像若自带额外企业根证书，需一并合入 `cat` 命令。Java/Node.js/Python 等运行时仍按各自的信任库读取，必要时配合 `JAVA_TOOL_OPTIONS` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE`。
+- agent 容器同样挂载 `ca-bundle` 卷，并通过 `SSL_CERT_FILE` 指向 `/ca-bundle/ca-certificates.crt`，使 Go 在直连原始目的重新发起 TLS 时（`direct_without_client_id` 或解密后的 HTTPS 回退）按该信任库校验证书；若这些直连目标使用内网私有 CA，需一并合入 `cat` 命令。经 rdgw 转发的流量则应在 server 侧配置 `-upstream-ca-file`。
 - 该挂载对同一 Pod 内挂载了它的所有业务容器生效；多命名空间大规模部署建议使用第 1 节的 trust-manager Bundle，可自动分发与更新 CA。
 
 ## pinning、mTLS 与失败处理

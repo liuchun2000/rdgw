@@ -148,13 +148,13 @@ Mount the generated `rdgw-agent-ca` ConfigMap into application containers. Trust
 - Node.js: `NODE_EXTRA_CA_CERTS`
 - Python certifi: `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`
 
-If cert-manager / trust-manager is not available, the InitContainer can merge the CA into a bundle and bind-mount it over the application's default trust store; see "3. Merge the CA and bind-mount it in the InitContainer".
+If cert-manager / trust-manager is not available, the InitContainer merges the CA into a bundle and bind-mounts it over the application's default trust store; see section 2 and the notes in section 3.
 
-### 2. Set up iptables redirection in a Pod InitContainer
+### 2. Set up iptables redirection and CA bundle in a Pod InitContainer
 
 Give the agent container a fixed `runAsUser: 10001` so the InitContainer can exclude the agent's own outbound traffic by UID and avoid loops. Also exclude local cluster CIDRs (Pod CIDR and Service CIDR), the rdgw server address, loopback, and cloud metadata addresses. In-cluster dependencies such as databases, Kafka, and MQ then stay direct, and only traffic to non-local networks (other rdgw clients' internal networks) enters the agent.
 
-`/etc/rdgw-agent/agent.json` is not a file shipped in this repository. Save the JSON example from "Build and configuration" above as `agent.json` after adapting it to your environment (server address, CA paths, and any optional static/bypass rules), and mount it via a ConfigMap. Do not put `proxy_token` in the ConfigMap; inject it as an environment variable from a Secret as shown below. If `ca_file` / `ca_key_file` are configured, also mount the CA Secret into `/etc/rdgw-agent`:
+`/etc/rdgw-agent/agent.json` is not a file shipped in this repository. Save the JSON example from "Build and configuration" above as `agent.json` after adapting it to your environment (server address, CA paths, and any optional static/bypass rules), and mount it via a ConfigMap. Do not put `proxy_token` in the ConfigMap; inject it as an environment variable from a Secret as shown below. The InitContainer also merges the agent MITM CA into a bundle and writes it to a shared `emptyDir` for application containers. This requires a fixed `ca_file` / `ca_key_file` (not `auto_ca`): mount the CA Secret into the agent container and the matching public certificate into the InitContainer:
 
 ```bash
 kubectl -n <namespace> create configmap rdgw-agent-config --from-file=agent.json=./agent.json
@@ -187,6 +187,13 @@ initContainers:
         iptables -t nat -C POSTROUTING -j RETURN 2>/dev/null || \
           iptables -t nat -A POSTROUTING -j RETURN
         iptables -t nat -A RDGW_AGENT -p tcp -j REDIRECT --to-ports 18080
+        cat /etc/ssl/certs/ca-certificates.crt /rdgw-ca/ca.crt > /ca-bundle/ca-certificates.crt
+    volumeMounts:
+      - name: agent-ca-public
+        mountPath: /rdgw-ca
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
 containers:
   - name: rdgw-agent
     image: your-registry/rdgw-agent:latest
@@ -199,13 +206,46 @@ containers:
           secretKeyRef:
             name: rdgw-agent-token
             key: token
+      - name: SSL_CERT_FILE
+        value: /ca-bundle/ca-certificates.crt
     volumeMounts:
       - name: agent-config
+        mountPath: /etc/rdgw-agent/agent.json
+        subPath: agent.json
+        readOnly: true
+      - name: agent-ca
         mountPath: /etc/rdgw-agent
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
+        readOnly: true
+  - name: app
+    image: your-registry/your-app:latest
+    volumeMounts:
+      - name: ca-bundle
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+        readOnly: true
+    # Runtimes that read their own trust store can point to the same bundle:
+    # env:
+    #   - name: NODE_EXTRA_CA_CERTS       # Node.js
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: REQUESTS_CA_BUNDLE        # Python requests / certifi
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: SSL_CERT_FILE             # Go / OpenSSL-based clients
+    #     value: /etc/ssl/certs/ca-certificates.crt
 volumes:
   - name: agent-config
     configMap:
       name: rdgw-agent-config
+  - name: agent-ca
+    secret:
+      secretName: rdgw-agent-ca   # contains ca.crt and ca.key, matching ca_file / ca_key_file in agent.json
+  - name: agent-ca-public
+    secret:
+      secretName: rdgw-agent-ca-public   # contains ca.crt, matching the CA in rdgw-agent-ca
+  - name: ca-bundle
+    emptyDir: {}
 ```
 
 Notes:
@@ -218,47 +258,16 @@ Notes:
 - UDP (DNS), ICMP, Unix domain sockets, and HTTP/3 (QUIC/UDP 443) are unaffected by TCP redirection.
 - `PodSecurity restricted` forbids `NET_ADMIN`; in that case perform redirection at the node level with Istio CNI / Cilium, or use explicit proxy mode only.
 - Any container in the same netns with `CAP_NET_ADMIN` can delete these rules, so do not treat sidecar interception as a strong security boundary; combine it with `NetworkPolicy` to restrict egress.
+- The InitContainer also appends the CA merge command after the iptables rules and writes the bundle to the shared `ca-bundle` volume; section 3 explains the trust-store details and caveats.
 
-### 3. Merge the CA and bind-mount it in the InitContainer (without trust-manager)
+### 3. Notes on InitContainer CA injection (without trust-manager)
 
-Append the CA merge step to the InitContainer's iptables rules from section 2, and mount the resulting bundle over the application container's default trust store. The following shows only what is added relative to section 2:
-
-```yaml
-initContainers:
-  - name: rdgw-agent-iptables
-    # securityContext / command are the same as in section 2; keep all iptables rules and append:
-    args:
-      - |
-        # Keep all iptables rules from section 2, then append this line
-        cat /etc/ssl/certs/ca-certificates.crt /rdgw-ca/ca.crt > /ca-bundle/ca-certificates.crt
-    volumeMounts:
-      - name: agent-ca-public
-        mountPath: /rdgw-ca
-        readOnly: true
-      - name: ca-bundle
-        mountPath: /ca-bundle
-containers:
-  - name: <application container>
-    volumeMounts:
-      - name: ca-bundle
-        mountPath: /etc/ssl/certs/ca-certificates.crt
-        subPath: ca-certificates.crt
-        readOnly: true
-volumes:
-  - name: agent-ca-public
-    secret:
-      secretName: rdgw-agent-ca-public   # contains ca.crt, matching ca_file in agent.json
-  - name: ca-bundle
-    emptyDir: {}
-```
-
-**Purpose of the certificate bind-mount**: curl/OpenSSL load trust anchors from `/etc/ssl/certs/ca-certificates.crt` by default. Bind-mounting the merged bundle (InitContainer system CAs + agent MITM CA) over that single file with `subPath` makes every process in the application container trust the agent MITM CA by default, so `https://...` works without `--cacert` or environment variables such as `CURL_CA_BUNDLE` / `SSL_CERT_FILE`. Because only this file is overridden, hashed symlinks under `/etc/ssl/certs` remain intact.
-
-Notes:
+In the section 2 manifest, the InitContainer uses `alpine:3.20` system CAs plus `/rdgw-ca/ca.crt` to produce `/ca-bundle/ca-certificates.crt`, which application containers bind-mount over `/etc/ssl/certs/ca-certificates.crt` with `subPath`. curl/OpenSSL load trust anchors from that file by default, so `https://...` works without `--cacert` or environment variables such as `CURL_CA_BUNDLE` / `SSL_CERT_FILE`. Overriding only this file leaves hashed symlinks under `/etc/ssl/certs` intact.
 
 - InitContainers and application containers do not share a rootfs. The InitContainer must write the merged bundle to a shared `emptyDir` for the application container to mount; editing `/etc/ssl/certs/ca-certificates.crt` inside the InitContainer has no effect on other containers.
 - The InitContainer runs before the agent starts, so `auto_ca`'s `ca_mirror_file` does not exist yet. Use a fixed `ca_file` / `ca_key_file` and mount the matching public certificate into the InitContainer; `auto_ca` regenerates the CA on every agent start, invalidating already-injected trust.
 - System CAs in the bundle come from the InitContainer image (`alpine:3.20`); merge any extra corporate root CAs from the application image into the `cat` command if needed. Java/Node.js/Python runtimes use their own trust stores and may still need `JAVA_TOOL_OPTIONS` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE`.
+- The agent container mounts the same `ca-bundle` volume and points `SSL_CERT_FILE` at `/ca-bundle/ca-certificates.crt`, so Go's TLS verification uses this trust store when the agent re-originates TLS directly to the real target (`direct_without_client_id` or decrypted HTTPS fallback). Add any internal CA required by those direct targets to the `cat` command; for traffic routed through rdgw, configure the server's `-upstream-ca-file` instead.
 - The mount applies to every application container in the Pod that uses it. For large multi-namespace deployments, prefer the trust-manager Bundle in section 1, which distributes and updates the CA automatically.
 
 ## Pinning, mTLS, and failure handling
