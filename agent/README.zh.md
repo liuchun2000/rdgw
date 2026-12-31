@@ -214,12 +214,21 @@ containers:
       - name: agent-ca
         mountPath: /etc/rdgw-agent
         readOnly: true
-  - name: <业务容器>
+  - name: app
+    image: your-registry/your-app:latest
     volumeMounts:
       - name: ca-bundle
         mountPath: /etc/ssl/certs/ca-certificates.crt
         subPath: ca-certificates.crt
         readOnly: true
+    # 使用独立信任库的运行时可指向同一 bundle：
+    # env:
+    #   - name: NODE_EXTRA_CA_CERTS       # Node.js
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: REQUESTS_CA_BUNDLE        # Python requests / certifi
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: SSL_CERT_FILE             # Go / 基于 OpenSSL 的客户端
+    #     value: /etc/ssl/certs/ca-certificates.crt
 volumes:
   - name: agent-config
     configMap:

@@ -214,12 +214,21 @@ containers:
       - name: agent-ca
         mountPath: /etc/rdgw-agent
         readOnly: true
-  - name: <application container>
+  - name: app
+    image: your-registry/your-app:latest
     volumeMounts:
       - name: ca-bundle
         mountPath: /etc/ssl/certs/ca-certificates.crt
         subPath: ca-certificates.crt
         readOnly: true
+    # Runtimes that read their own trust store can point to the same bundle:
+    # env:
+    #   - name: NODE_EXTRA_CA_CERTS       # Node.js
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: REQUESTS_CA_BUNDLE        # Python requests / certifi
+    #     value: /etc/ssl/certs/ca-certificates.crt
+    #   - name: SSL_CERT_FILE             # Go / OpenSSL-based clients
+    #     value: /etc/ssl/certs/ca-certificates.crt
 volumes:
   - name: agent-config
     configMap:
