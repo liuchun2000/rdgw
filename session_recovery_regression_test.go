@@ -67,7 +67,8 @@ func TestFreshDialAvoidsHalfOpenSession(t *testing.T) {
 				return conn, nil
 			},
 		}
-		ws, _, err := dialer.DialContext(ctx, "ws"+strings.TrimPrefix(tunnel.URL, "http")+"/v3/connect", nil)
+		ws, resp, err := dialer.DialContext(ctx, "ws"+strings.TrimPrefix(tunnel.URL, "http")+"/v3/connect",
+			withProtocolVersion(nil, clientProtocolVersion))
 		if err != nil {
 			cancel()
 			t.Fatal(err)
@@ -75,6 +76,7 @@ func TestFreshDialAvoidsHalfOpenSession(t *testing.T) {
 		agent := NewClientSession(func(network, addr string) bool {
 			return network == "tcp" && addr == target.Host
 		}, ws)
+		agent.protocolVersion = negotiateProtocolVersion(clientProtocolVersion, protocolVersionFromHeader(resp.Header))
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

@@ -61,6 +61,8 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 	_ = buf.Flush()
 
 	_, port, _ := net.SplitHostPort(target)
+	// clientConn 的读侧使用 buf.Reader，保留 Hijack 前已预读的客户端数据。
+	clientSrc := &prefixConn{Conn: clientConn, r: buf.Reader}
 	// bypass（例如客户端启用了证书锁定或 CONNECT 明文 80 端口）：不解密，
 	// 直接把 CONNECT 后的字节流接到 SOCKS5。
 	if port == "80" || a.cfg.shouldBypassMITM(hostOnly) {
@@ -73,14 +75,14 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 			return
 		}
-		relayConnections(clientConn, upstream)
+		relayConnections(clientSrc, upstream)
 		return
 	}
 
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		return
 	}
-	tlsConn := tls.Server(clientConn, a.ca.tlsConfig(hostOnly))
+	tlsConn := tls.Server(clientSrc, a.ca.tlsConfig(hostOnly))
 	if err := tlsConn.HandshakeContext(r.Context()); err != nil {
 		return
 	}
@@ -94,6 +96,10 @@ func (a *agent) runProxy(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen proxy: %w", err)
 	}
+	return a.serveProxy(ctx, ln)
+}
+
+func (a *agent) serveProxy(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{Handler: a.proxyHandler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

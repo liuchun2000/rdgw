@@ -283,7 +283,8 @@ func relayHTTPUpgrade(w http.ResponseWriter, resp *http.Response) error {
 	}
 	_ = buf.Flush()
 	// 101 响应头已在 w.WriteHeader 中写入；双向转发 WebSocket 帧。
-	relayConnections(conn, rwc)
+	// buf.Reader 保留了 Hijack 前已预读的客户端帧，避免升级后的早期数据丢失。
+	relayConnections(&prefixConn{Conn: conn, r: buf.Reader}, rwc)
 	_ = conn.Close()
 	_ = rwc.Close()
 	return nil

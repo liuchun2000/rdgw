@@ -21,6 +21,14 @@ func (p *prefixConn) Read(b []byte) (int, error) {
 	return p.r.Read(b)
 }
 
+// CloseWrite 保留底层连接的半关闭语义；不支持时关闭整条连接。
+func (p *prefixConn) CloseWrite() error {
+	if cw, ok := p.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return p.Conn.Close()
+}
+
 // lookupOriginalDst 可在测试中替换；生产环境通过 SO_ORIG_DST 取 REDIRECT 前的原始目的。
 var lookupOriginalDst = originalDst
 
@@ -31,6 +39,10 @@ func (a *agent) runTransparent(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen transparent: %w", err)
 	}
+	return a.serveTransparent(ctx, ln)
+}
+
+func (a *agent) serveTransparent(ctx context.Context, ln net.Listener) error {
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -137,7 +149,8 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 		if _, err := upstream.Write(consumed); err != nil {
 			return
 		}
-		pc := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(consumed), br)}
+		// consumed 已先行写入上游，后续中继只读取 br 中尚未消费的字节，避免重复发送 ClientHello。
+		pc := &prefixConn{Conn: conn, r: br}
 		relayConnections(pc, upstream)
 		return
 	}
