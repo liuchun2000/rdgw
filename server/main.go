@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -277,32 +278,67 @@ type proxyConfig struct {
 	proxyAuth             *authStore
 }
 
+// maxPooledTransports 是 transportPool 默认保留的 client transport 数量上限。
+// client ID 可由调用方指定，必须设置上限避免 map 随请求无限增长。
+const maxPooledTransports = 1024
+
 type transportPool struct {
-	mu         sync.Mutex
-	transports map[string]*http.Transport
+	mu      sync.Mutex
+	entries map[string]*list.Element // clientKey -> *transportEntry
+	lru     *list.List               // 前端为最近使用
+	max     int                      // 0 表示使用 maxPooledTransports
+}
+
+type transportEntry struct {
+	clientKey string
+	transport *http.Transport
+}
+
+func (p *transportPool) capacity() int {
+	if p.max > 0 {
+		return p.max
+	}
+	return maxPooledTransports
 }
 
 func (p *transportPool) get(clientKey string, server *rdgw.Server, cfg proxyConfig) *http.Transport {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.transports == nil {
-		p.transports = make(map[string]*http.Transport)
+	if p.entries == nil {
+		p.entries = make(map[string]*list.Element)
 	}
-	if transport := p.transports[clientKey]; transport != nil {
-		return transport
+	if p.lru == nil {
+		p.lru = list.New()
+	}
+	if elem, ok := p.entries[clientKey]; ok {
+		p.lru.MoveToFront(elem)
+		return elem.Value.(*transportEntry).transport
 	}
 	dialer := server.Dialer(clientKey)
 	transport := newTransport(dialer, cfg)
-	p.transports[clientKey] = transport
+	elem := p.lru.PushFront(&transportEntry{clientKey: clientKey, transport: transport})
+	p.entries[clientKey] = elem
+	for p.lru.Len() > p.capacity() {
+		oldest := p.lru.Back()
+		if oldest == nil {
+			break
+		}
+		p.lru.Remove(oldest)
+		evicted := oldest.Value.(*transportEntry)
+		delete(p.entries, evicted.clientKey)
+		evicted.transport.CloseIdleConnections()
+	}
 	return transport
 }
 
 func (p *transportPool) close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, transport := range p.transports {
-		transport.CloseIdleConnections()
+	for _, elem := range p.entries {
+		elem.Value.(*transportEntry).transport.CloseIdleConnections()
 	}
+	p.entries = nil
+	p.lru = nil
 }
 
 func newTransport(dialer rdgw.Dialer, cfg proxyConfig) *http.Transport {
@@ -778,7 +814,7 @@ func main() {
 		responseHeaderTimeout: responseHeaderTimeout,
 		httpLimit:             httpLimitCh,
 		socksLimit:            socksLimitCh,
-		transports:            &transportPool{transports: make(map[string]*http.Transport)},
+		transports:            &transportPool{},
 		proxyAuth:             auth,
 	}
 	handler := rdgw.New(auth.authorize, rdgw.DefaultErrorWriter)

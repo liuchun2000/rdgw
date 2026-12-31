@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"sort"
 	"sync"
 	"time"
 
@@ -176,14 +177,28 @@ func (sm *sessionManager) addListener(listener sessionListener) {
 	}
 }
 
+// listClients 返回本地已注册 client 与 peer 会话学到的远端 client key 并集。
+// 结果排序，便于调用方与测试稳定比较；调用方持有 sm.Lock 时只读会话的 remoteClientKeys 快照。
 func (sm *sessionManager) listClients() []string {
 	sm.Lock()
 	defer sm.Unlock()
-	clients := make([]string, 0, len(sm.clients))
+	clients := make(map[string]struct{}, len(sm.clients))
 	for c := range sm.clients {
-		clients = append(clients, c)
+		clients[c] = struct{}{}
 	}
-	return clients
+	for _, sessions := range sm.peers {
+		for _, session := range sessions {
+			for _, c := range session.remoteClientKeysSnapshot() {
+				clients[c] = struct{}{}
+			}
+		}
+	}
+	res := make([]string, 0, len(clients))
+	for c := range clients {
+		res = append(res, c)
+	}
+	sort.Strings(res)
+	return res
 }
 
 // disconnect 复制目标 client 的会话列表后在锁外关闭底层连接，

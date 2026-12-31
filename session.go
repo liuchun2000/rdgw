@@ -188,6 +188,17 @@ func (s *Session) getSessionKeys(clientKey string) map[int]bool {
 	return copyKeys
 }
 
+// remoteClientKeysSnapshot 返回该会话通过 AddClient 学到的远端 client key 副本。
+func (s *Session) remoteClientKeysSnapshot() []string {
+	s.RLock()
+	defer s.RUnlock()
+	keys := make([]string, 0, len(s.remoteClientKeys))
+	for clientKey := range s.remoteClientKeys {
+		keys = append(keys, clientKey)
+	}
+	return keys
+}
+
 func (s *Session) hasSessionKey(clientKey string) bool {
 	s.RLock()
 	defer s.RUnlock()
