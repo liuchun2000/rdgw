@@ -4,9 +4,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -51,4 +53,24 @@ func TestObservabilityMetricsExposed(t *testing.T) {
 			t.Errorf("metrics output missing %q", want)
 		}
 	}
+}
+
+func TestConcurrentRegisterAndMetricUpdates(t *testing.T) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		MustRegister(prometheus.NewRegistry())
+	}()
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			IncSMTotalAddWS("race-client", false)
+			AddSMTotalTransmitBytesOnWS("race-client", 1)
+			AddSMTotalReceiveBytesOnWS("race-client", 1)
+			ObserveProxyHTTPRequest("http", "2xx", time.Millisecond)
+		}()
+	}
+	wg.Wait()
 }

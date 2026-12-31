@@ -108,7 +108,7 @@ func peerLabel(peer bool) string {
 }
 
 func IncSMActiveWS(clientKey string, peer bool) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ActiveWebsocketSessions.With(prometheus.Labels{
 			"clientkey": clientKey,
 			"peer":      peerLabel(peer),
@@ -117,7 +117,7 @@ func IncSMActiveWS(clientKey string, peer bool) {
 }
 
 func DecSMActiveWS(clientKey string, peer bool) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ActiveWebsocketSessions.With(prometheus.Labels{
 			"clientkey": clientKey,
 			"peer":      peerLabel(peer),
@@ -126,7 +126,7 @@ func DecSMActiveWS(clientKey string, peer bool) {
 }
 
 func IncSMActiveConnections(clientKey, proto, addr string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ActiveConnections.With(prometheus.Labels{
 			"clientkey": clientKey,
 			"proto":     proto,
@@ -136,7 +136,7 @@ func IncSMActiveConnections(clientKey, proto, addr string) {
 }
 
 func DecSMActiveConnections(clientKey, proto, addr string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ActiveConnections.With(prometheus.Labels{
 			"clientkey": clientKey,
 			"proto":     proto,
@@ -146,25 +146,25 @@ func DecSMActiveConnections(clientKey, proto, addr string) {
 }
 
 func SetProxyHTTPLimit(limit int) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxyHTTPLimit.Set(float64(limit))
 	}
 }
 
 func IncProxyHTTPActiveRequests() {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxyHTTPActiveRequests.Inc()
 	}
 }
 
 func DecProxyHTTPActiveRequests() {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxyHTTPActiveRequests.Dec()
 	}
 }
 
 func ObserveProxyHTTPRequest(scheme, outcome string, duration time.Duration) {
-	if !prometheusMetrics {
+	if !prometheusMetrics.Load() {
 		return
 	}
 	labels := prometheus.Labels{"scheme": scheme, "outcome": outcome}
@@ -173,37 +173,37 @@ func ObserveProxyHTTPRequest(scheme, outcome string, duration time.Duration) {
 }
 
 func SetProxySOCKS5Limit(limit int) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxySOCKS5Limit.Set(float64(limit))
 	}
 }
 
 func IncProxySOCKS5ActiveConnections() {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxySOCKS5ActiveConnections.Inc()
 	}
 }
 
 func DecProxySOCKS5ActiveConnections() {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxySOCKS5ActiveConnections.Dec()
 	}
 }
 
 func IncProxySOCKS5Connections(result string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxySOCKS5Connections.With(prometheus.Labels{"result": result}).Inc()
 	}
 }
 
 func ObserveProxySOCKS5Handshake(result string, duration time.Duration) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxySOCKS5HandshakeDuration.With(prometheus.Labels{"result": result}).Observe(duration.Seconds())
 	}
 }
 
 func ObserveProxySOCKS5Session(duration time.Duration) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		ProxySOCKS5SessionDuration.Observe(duration.Seconds())
 	}
 }

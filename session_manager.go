@@ -293,9 +293,11 @@ func fallbackDialer(sessions []*Session, prefix string) Dialer {
 	}
 }
 
-func (sm *sessionManager) add(clientKey string, conn *websocket.Conn, peer bool) *Session {
+func (sm *sessionManager) add(clientKey string, conn *websocket.Conn, peer bool, protocolVersion int) *Session {
 	sessionKey := rand.Int63()
 	session := newSession(sessionKey, clientKey, newWSConn(conn))
+	// 在发布到 sessionManager 之前写入协商版本，避免并发读取时产生数据竞争。
+	session.protocolVersion = protocolVersion
 
 	sm.Lock()
 

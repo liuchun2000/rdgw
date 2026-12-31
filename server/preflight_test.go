@@ -243,9 +243,10 @@ func TestStartupSummaryReportsExposureAndAuthState(t *testing.T) {
 		connectAddr:    "127.0.0.1:8123",
 		proxyAddr:      "0.0.0.0:8124",
 		socksAddr:      "0.0.0.0:2222",
-		clientAuthFile: "client-auth.json",
-		proxyAuthFile:  "proxy-auth.json",
-		verifyUpstream: true,
+		clientAuthFile:      "client-auth.json",
+		proxyAuthFile:       "proxy-auth.json",
+		originAllowlistFile: "origin-allowlist.json",
+		verifyUpstream:      true,
 	}
 	summary := strings.Join(cfg.startupSummary(), "\n")
 	for _, want := range []string{
@@ -255,6 +256,7 @@ func TestStartupSummaryReportsExposureAndAuthState(t *testing.T) {
 		"mode=development",
 		"client-auth=client-auth.json",
 		"proxy-caller-auth=proxy-auth.json",
+		"origin-allowlist=origin-allowlist.json",
 		"upstream-tls-verify=true",
 	} {
 		if !strings.Contains(summary, want) {
@@ -265,9 +267,10 @@ func TestStartupSummaryReportsExposureAndAuthState(t *testing.T) {
 	cfg.production = true
 	cfg.clientAuthFile = ""
 	cfg.proxyAuthFile = ""
+	cfg.originAllowlistFile = ""
 	cfg.verifyUpstream = false
 	joined := strings.Join(cfg.startupSummary(), "\n")
-	for _, want := range []string{"mode=production", "client-auth=disabled", "proxy-caller-auth=disabled", "upstream-tls-verify=false"} {
+	for _, want := range []string{"mode=production", "client-auth=disabled", "proxy-caller-auth=disabled", "origin-allowlist=disabled", "upstream-tls-verify=false"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("production startupSummary missing %q:\n%s", want, joined)
 		}

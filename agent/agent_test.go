@@ -361,6 +361,70 @@ func TestWriteResponseConnChunked(t *testing.T) {
 	<-done
 }
 
+func TestWriteResponseConnFiltersHopByHopHeaders(t *testing.T) {
+	payload := []byte("ok-body")
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	resp := &http.Response{
+		StatusCode:    http.StatusOK,
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		ContentLength: int64(len(payload)),
+		Header: http.Header{
+			"Content-Type":       []string{"text/plain"},
+			"Connection":         []string{"X-Drop-Me, close"},
+			"X-Drop-Me":          []string{"secret"},
+			"Proxy-Authenticate": []string{"Basic"},
+			"Keep-Alive":         []string{"timeout=5"},
+		},
+		Body: io.NopCloser(bytes.NewReader(payload)),
+	}
+	done := make(chan struct{})
+	go func() {
+		writeResponseConn(serverConn, http.Header{}, resp)
+		close(done)
+	}()
+
+	got, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	if err != nil || !bytes.Equal(body, payload) {
+		t.Fatalf("unexpected body %q, err=%v", body, err)
+	}
+	if got.Header.Get("Content-Type") != "text/plain" {
+		t.Fatalf("end-to-end header lost: %v", got.Header)
+	}
+	for _, h := range []string{"Connection", "X-Drop-Me", "Proxy-Authenticate", "Keep-Alive"} {
+		if got.Header.Get(h) != "" {
+			t.Fatalf("hop-by-hop header %s leaked: %v", h, got.Header)
+		}
+	}
+	<-done
+
+	upgrade := http.Header{
+		"Connection":       []string{"Upgrade"},
+		"Upgrade":          []string{"websocket"},
+		"Proxy-Connection": []string{"keep-alive"},
+		"X-Keep":           []string{"yes"},
+	}
+	filtered := filterResponseHeaders(upgrade, true)
+	if filtered.Get("Connection") != "Upgrade" || filtered.Get("Upgrade") != "websocket" || filtered.Get("X-Keep") != "yes" {
+		t.Fatalf("101 upgrade headers damaged: %v", filtered)
+	}
+	if filtered.Get("Proxy-Connection") != "" {
+		t.Fatalf("101 upgrade leaked hop-by-hop header: %v", filtered)
+	}
+	if upgrade.Get("Proxy-Connection") != "keep-alive" {
+		t.Fatalf("filterResponseHeaders must not mutate source headers: %v", upgrade)
+	}
+}
+
 func TestExplicitProxyHTTPSMITM(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("secure:" + r.Host))
@@ -759,11 +823,19 @@ func TestProxyTokenLengthLimit(t *testing.T) {
 }
 
 func TestTransparentDirectFallback(t *testing.T) {
+	var hdrMu sync.Mutex
+	var plainHdr, tlsHdr http.Header
 	plainUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrMu.Lock()
+		plainHdr = r.Header.Clone()
+		hdrMu.Unlock()
 		_, _ = w.Write([]byte("upstream:" + r.URL.Path))
 	}))
 	defer plainUpstream.Close()
 	tlsUp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdrMu.Lock()
+		tlsHdr = r.Header.Clone()
+		hdrMu.Unlock()
 		_, _ = w.Write([]byte("tls-upstream:" + r.URL.Path))
 	}))
 	defer tlsUp.Close()
@@ -840,11 +912,26 @@ func TestTransparentDirectFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = fmt.Fprintf(conn, "GET /p HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", plainHost)
+	_, _ = fmt.Fprintf(conn, "GET /p HTTP/1.1\r\nHost: %s\r\n"+
+		"%s: wss\r\n%s: evil.example\r\n%s: secret-token\r\n"+
+		"Proxy-Authorization: Basic c2VjcmV0\r\nAuthorization: Bearer keep\r\n"+
+		"Connection: close\r\n\r\n",
+		plainHost, schemeHeader, hostHeader, proxyTokenHeader)
 	raw, _ = io.ReadAll(conn)
 	_ = conn.Close()
 	if !strings.Contains(string(raw), "upstream:/p") || f.requestCount() != count {
 		t.Fatalf("plain direct fallback failed: %q", raw)
+	}
+	hdrMu.Lock()
+	got := plainHdr
+	hdrMu.Unlock()
+	for _, h := range []string{clientIDHeader, schemeHeader, hostHeader, proxyTokenHeader, "Proxy-Authorization"} {
+		if got.Get(h) != "" {
+			t.Fatalf("plain direct fallback leaked %s to upstream: %v", h, got)
+		}
+	}
+	if got.Get("Authorization") != "Bearer keep" {
+		t.Fatalf("plain direct fallback lost business header: %v", got)
 	}
 
 	// 非 HTTP 字节流：原样直连中继。
@@ -882,11 +969,21 @@ func TestTransparentDirectFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = fmt.Fprintf(tlsConn, "GET /t HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+	_, _ = fmt.Fprintf(tlsConn, "GET /t HTTP/1.1\r\nHost: example.com\r\n"+
+		"%s: secret-token\r\nX-Connection-Token: drop-me\r\nConnection: X-Connection-Token, close\r\n\r\n",
+		proxyTokenHeader)
 	raw, _ = io.ReadAll(tlsConn)
 	_ = tlsConn.Close()
 	if !strings.Contains(string(raw), "tls-upstream:/t") || f.requestCount() != count {
 		t.Fatalf("https direct fallback failed: %q", raw)
+	}
+	hdrMu.Lock()
+	got = tlsHdr
+	hdrMu.Unlock()
+	for _, h := range []string{proxyTokenHeader, "X-Connection-Token"} {
+		if got.Get(h) != "" {
+			t.Fatalf("https direct fallback leaked %s to upstream: %v", h, got)
+		}
 	}
 }
 

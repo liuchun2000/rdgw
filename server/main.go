@@ -391,7 +391,10 @@ func resolveProxyTarget(req *http.Request) (proxyTarget, error) {
 		if clientKey == "" {
 			return proxyTarget{}, errNoProxyRoute
 		}
-		scheme := req.PathValue("scheme")
+		if !validProxyClientID(clientKey) {
+			return proxyTarget{}, fmt.Errorf("invalid client ID in path")
+		}
+		scheme := strings.ToLower(strings.TrimSpace(req.PathValue("scheme")))
 		pathEscaped, err := targetPath(req)
 		if err != nil {
 			return proxyTarget{}, fmt.Errorf("invalid proxy path: %w", err)
@@ -416,7 +419,7 @@ func resolveProxyTarget(req *http.Request) (proxyTarget, error) {
 		if !validProxyClientID(clientKey) {
 			return proxyTarget{}, fmt.Errorf("invalid %s", clientIDHeader)
 		}
-		scheme := strings.ToLower(req.Header.Get(schemeHeader))
+		scheme := strings.ToLower(strings.TrimSpace(req.Header.Get(schemeHeader)))
 		_, _, hostAuthority, err := normalizeTarget(scheme, req.Header.Get(hostHeader))
 		if err != nil {
 			return proxyTarget{}, fmt.Errorf("invalid target: %w", err)
@@ -563,9 +566,9 @@ func proxyAuthHandler(auth *authStore, next http.Handler) http.Handler {
 
 func dispatch(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cfg proxyConfig) {
 	start := time.Now()
-	scheme := req.PathValue("scheme")
+	scheme := strings.ToLower(strings.TrimSpace(req.PathValue("scheme")))
 	if scheme == "" {
-		scheme = strings.ToLower(req.Header.Get(schemeHeader))
+		scheme = strings.ToLower(strings.TrimSpace(req.Header.Get(schemeHeader)))
 	}
 	outcome := "unknown"
 	defer func() {
@@ -597,6 +600,28 @@ func dispatch(server *rdgw.Server, rw http.ResponseWriter, req *http.Request, cf
 		}
 	}
 	outcome = proxyRequest(server, rw, req, target, cfg)
+}
+
+// peerSpec 是一条 -peers 配置解析后的 peer 信息。
+type peerSpec struct {
+	id, token, url string
+}
+
+// parsePeers 解析 id:token:url 逗号列表，任何空条目或字段缺失都返回明确错误。
+func parsePeers(raw string) ([]peerSpec, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var specs []peerSpec
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		parts := strings.SplitN(entry, ":", 3)
+		if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+			return nil, fmt.Errorf("invalid peer entry %q: expected id:token:url", entry)
+		}
+		specs = append(specs, peerSpec{id: parts[0], token: parts[1], url: parts[2]})
+	}
+	return specs, nil
 }
 
 func main() {
@@ -686,6 +711,7 @@ func main() {
 		socksAddr:           rawAddr,
 		clientAuthFile:      clientAuthFile,
 		proxyAuthFile:       proxyAuthFile,
+		originAllowlistFile: originFile,
 		upstreamCAFile:      caFile,
 		verifyUpstream:      verifyUpstream,
 		debug:               debug,
@@ -765,12 +791,15 @@ func main() {
 		}
 	}
 
-	for _, peer := range strings.Split(peers, ",") {
-		parts := strings.SplitN(strings.TrimSpace(peer), ":", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		handler.AddPeer(parts[2], parts[0], parts[1])
+	peerSpecs, err := parsePeers(peers)
+	if err != nil {
+		logrus.Fatalf("invalid -peers: %v", err)
+	}
+	if len(peerSpecs) > 0 && (peerID == "" || peerToken == "") {
+		logrus.Fatal("-peers requires -id and -token")
+	}
+	for _, spec := range peerSpecs {
+		handler.AddPeer(spec.url, spec.id, spec.token)
 	}
 
 	// 启动 SOCKS5 监听（和 HTTP 监听并行，共用同一个 handler）

@@ -576,3 +576,56 @@ func runSyncRaceLoad(t *testing.T, totalRequests int) (totalErrors, syncErrors i
 
 	return errCount, syncErrCount
 }
+
+func TestServerHandshakeStoresNegotiatedProtocolVersion(t *testing.T) {
+	s := New(func(req *http.Request) (string, bool, error) {
+		return req.Header.Get("X-Test-Client"), true, nil
+	}, DefaultErrorWriter)
+	ts := httptest.NewServer(http.HandlerFunc(s.ServeHTTP))
+	defer ts.Close()
+	wsURL := "ws" + ts.URL[4:]
+
+	sessionVersion := func(clientKey string) (int, bool) {
+		s.sessions.Lock()
+		defer s.sessions.Unlock()
+		clients := s.sessions.clients[clientKey]
+		if len(clients) == 0 {
+			return 0, false
+		}
+		return clients[0].protocolVersion, true
+	}
+	waitVersion := func(clientKey string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if got, ok := sessionVersion(clientKey); ok && got == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		got, ok := sessionVersion(clientKey)
+		t.Fatalf("session %s protocolVersion = (%d, %t), want %d", clientKey, got, ok, want)
+	}
+
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, withProtocolVersion(http.Header{
+		"X-Test-Client": {"modern-client"},
+	}, clientProtocolVersion))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wantModern := negotiateProtocolVersion(serverProtocolVersion, clientProtocolVersion)
+	if got := protocolVersionFromHeader(resp.Header); got != wantModern {
+		t.Fatalf("handshake response version = %d, want %d", got, wantModern)
+	}
+	waitVersion("modern-client", wantModern)
+
+	legacyConn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"X-Test-Client": {"legacy-client"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyConn.Close()
+	waitVersion("legacy-client", protocolVersionLegacy)
+}

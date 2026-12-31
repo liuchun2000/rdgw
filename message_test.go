@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"io"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -93,5 +95,44 @@ func TestMessageWriteToErrorReturnsZeroBytes(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("WriteTo() bytes = %d, want 0", n)
+	}
+}
+
+func TestMessageBytesCachedAndHeaderBounds(t *testing.T) {
+	msg := &message{
+		id:          math.MinInt64,
+		connID:      math.MaxInt64,
+		messageType: Data,
+		bytes:       []byte("payload"),
+	}
+	first := msg.Bytes()
+	second := msg.Bytes()
+	if len(first) != len(second) || &first[0] != &second[0] {
+		t.Fatal("Bytes() must return the cached frame instead of re-encoding")
+	}
+	parsed, err := newServerMessage(bytes.NewReader(first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.id != msg.id || parsed.connID != msg.connID || parsed.messageType != Data {
+		t.Fatalf("parsed header = (%d, %d, %v), want (%d, %d, %v)",
+			parsed.id, parsed.connID, parsed.messageType, msg.id, msg.connID, Data)
+	}
+	body, err := io.ReadAll(parsed)
+	if err != nil || string(body) != "payload" {
+		t.Fatalf("parsed body = %q, err = %v", body, err)
+	}
+
+	// 三个 varint 取极值且无 payload 时，旧固定 24 字节上限会越界。
+	extreme := &message{id: math.MinInt64, connID: math.MaxInt64, messageType: messageType(math.MaxInt64)}
+	parsedExtreme, err := newServerMessage(bytes.NewReader(extreme.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedExtreme.id != extreme.id || parsedExtreme.connID != extreme.connID ||
+		parsedExtreme.messageType != extreme.messageType {
+		t.Fatalf("extreme parsed = (%d, %d, %d), want (%d, %d, %d)",
+			parsedExtreme.id, parsedExtreme.connID, parsedExtreme.messageType,
+			extreme.id, extreme.connID, extreme.messageType)
 	}
 }

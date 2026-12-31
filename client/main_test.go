@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,87 +12,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
-
-func TestRunWithReconnectRetriesUntilConnected(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var calls atomic.Int32
-	err := runWithReconnect(ctx, time.Millisecond, 2*time.Millisecond, func(context.Context) error {
-		switch calls.Add(1) {
-		case 1, 2:
-			return errors.New("temporary failure")
-		default:
-			cancel()
-			return nil
-		}
-	})
-	if err != nil {
-		t.Fatalf("runWithReconnect() error = %v", err)
-	}
-	if got := calls.Load(); got != 3 {
-		t.Fatalf("connect called %d times, want 3", got)
-	}
-}
-
-func TestRunWithReconnectStopsOnContextCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	var calls atomic.Int32
-	err := runWithReconnect(ctx, time.Hour, time.Hour, func(context.Context) error {
-		calls.Add(1)
-		cancel()
-		return errors.New("temporary failure")
-	})
-	if err != nil {
-		t.Fatalf("runWithReconnect() error = %v", err)
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("connect called %d times, want 1", got)
-	}
-}
-
-func TestRunWithReconnectRejectsInvalidBackoff(t *testing.T) {
-	if err := runWithReconnect(context.Background(), time.Second, time.Millisecond, func(context.Context) error { return nil }); err == nil {
-		t.Fatal("runWithReconnect() accepted max backoff below initial backoff")
-	}
-	if err := runWithReconnect(context.Background(), 0, time.Second, func(context.Context) error { return nil }); err == nil {
-		t.Fatal("runWithReconnect() accepted non-positive initial backoff")
-	}
-}
-
-func TestRunWithReconnectStopsBeforeConnectWhenCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	var calls atomic.Int32
-	err := runWithReconnect(ctx, time.Millisecond, time.Millisecond, func(context.Context) error {
-		calls.Add(1)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("runWithReconnect() error = %v", err)
-	}
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("connect called %d times, want 0", got)
-	}
-}
-
-func TestRunWithReconnectRetriesOnCleanEnd(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var calls atomic.Int32
-	err := runWithReconnect(ctx, time.Millisecond, 2*time.Millisecond, func(context.Context) error {
-		if calls.Add(1) == 5 {
-			cancel()
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("runWithReconnect() error = %v", err)
-	}
-	if got := calls.Load(); got != 5 {
-		t.Fatalf("connect called %d times, want 5", got)
-	}
-}
 
 func TestLoadToken(t *testing.T) {
 	dir := t.TempDir()
@@ -240,6 +160,80 @@ func TestClientMainSendsTunnelHeaders(t *testing.T) {
 		t.Fatalf("X-Tunnel-Token = %q, want e2e-token", got)
 	}
 
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not stop on SIGTERM")
+	}
+	if exitErr != nil {
+		t.Fatalf("client exit error = %v, output = %s", exitErr, output.String())
+	}
+}
+
+func TestClientMainReconnectsAfterDialFailureAndCleanEnd(t *testing.T) {
+	attempts := make(chan int, 16)
+	var count atomic.Int32
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt := int(count.Add(1))
+		select {
+		case attempts <- attempt:
+		default:
+		}
+		if attempt == 2 {
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = ws.Close()
+			return
+		}
+		http.Error(w, "stop", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("reconnect-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := buildClientBinary(t)
+	cmd := exec.Command(bin, "-connect", "ws"+strings.TrimPrefix(srv.URL, "http")+"/connect",
+		"-id", "reconnect-id", "-token-file", tokenPath, "-debug=false")
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var exitErr error
+	go func() { exitErr = cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		_ = cmd.Process.Kill()
+		<-done
+	})
+
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case attempt := <-attempts:
+			if attempt >= 3 {
+				goto connected
+			}
+		case <-deadline:
+			t.Fatalf("client did not reconnect through dial failure and clean tunnel end (attempts=%d), output=%s",
+				count.Load(), output.String())
+		}
+	}
+connected:
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}

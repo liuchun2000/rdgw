@@ -3,13 +3,14 @@ package metrics
 import (
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 const metricsEnv = "CATTLE_PROMETHEUS_METRICS"
 
-var prometheusMetrics = false
+var prometheusMetrics atomic.Bool
 
 var defaultRegisterOnce sync.Once
 
@@ -110,7 +111,7 @@ func Register() {
 
 // MustRegister registers all metrics with the provided registerer
 func MustRegister(registerer prometheus.Registerer) {
-	prometheusMetrics = true
+	prometheusMetrics.Store(true)
 
 	// Session metrics
 	registerer.MustRegister(TotalAddWS)
@@ -151,7 +152,7 @@ func IncSMTotalAddWS(clientKey string, peer bool) {
 	} else {
 		peerStr = "false"
 	}
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalAddWS.With(
 			prometheus.Labels{
 				"clientkey": clientKey,
@@ -162,7 +163,7 @@ func IncSMTotalAddWS(clientKey string, peer bool) {
 
 func IncSMTotalRemoveWS(clientKey string, peer bool) {
 	var peerStr string
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		if peer {
 			peerStr = "true"
 		} else {
@@ -177,7 +178,7 @@ func IncSMTotalRemoveWS(clientKey string, peer bool) {
 }
 
 func AddSMTotalTransmitErrorBytesOnWS(clientKey string, size float64) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalTransmitErrorBytesOnWS.With(
 			prometheus.Labels{
 				"clientkey": clientKey,
@@ -186,7 +187,7 @@ func AddSMTotalTransmitErrorBytesOnWS(clientKey string, size float64) {
 }
 
 func AddSMTotalTransmitBytesOnWS(clientKey string, size float64) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalTransmitBytesOnWS.With(
 			prometheus.Labels{
 				"clientkey": clientKey,
@@ -195,7 +196,7 @@ func AddSMTotalTransmitBytesOnWS(clientKey string, size float64) {
 }
 
 func AddSMTotalReceiveBytesOnWS(clientKey string, size float64) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalReceiveBytesOnWS.With(
 			prometheus.Labels{
 				"clientkey": clientKey,
@@ -204,7 +205,7 @@ func AddSMTotalReceiveBytesOnWS(clientKey string, size float64) {
 }
 
 func IncSMTotalAddConnectionsForWS(clientKey, proto, addr string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalAddConnectionsForWS.With(
 			prometheus.Labels{
 				"clientkey": clientKey,
@@ -215,7 +216,7 @@ func IncSMTotalAddConnectionsForWS(clientKey, proto, addr string) {
 }
 
 func IncSMTotalRemoveConnectionsForWS(clientKey, proto, addr string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalRemoveConnectionsForWS.With(
 			prometheus.Labels{
 				"clientkey": clientKey,
@@ -226,7 +227,7 @@ func IncSMTotalRemoveConnectionsForWS(clientKey, proto, addr string) {
 }
 
 func IncSMTotalAddPeerAttempt(peer string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalAddPeerAttempt.With(
 			prometheus.Labels{
 				"peer": peer,
@@ -235,7 +236,7 @@ func IncSMTotalAddPeerAttempt(peer string) {
 }
 
 func IncSMTotalPeerConnected(peer string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalPeerConnected.With(
 			prometheus.Labels{
 				"peer": peer,
@@ -244,7 +245,7 @@ func IncSMTotalPeerConnected(peer string) {
 }
 
 func IncSMTotalPeerDisConnected(peer string) {
-	if prometheusMetrics {
+	if prometheusMetrics.Load() {
 		TotalPeerDisConnected.With(
 			prometheus.Labels{
 				"peer": peer,
