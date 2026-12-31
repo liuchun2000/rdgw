@@ -45,9 +45,11 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 	hostOnly := hostWithoutPort(target)
 	clientID, ok := a.cfg.resolveClientID(hostOnly, "/")
 	if !ok {
+		a.logError("connect_no_client_id", "host", hostOnly, "status", http.StatusBadGateway)
 		http.Error(w, "no rdgw client ID for "+hostOnly, http.StatusBadGateway)
 		return
 	}
+	a.stats.connectTunnels.Add(1)
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
@@ -66,12 +68,15 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// bypass（例如客户端启用了证书锁定或 CONNECT 明文 80 端口）：不解密，
 	// 直接把 CONNECT 后的字节流接到 SOCKS5。
 	if port == "80" || a.cfg.shouldBypassMITM(hostOnly) {
+		a.stats.socks5Dials.Add(1)
 		upstream, err := dialSOCKS5(r.Context(), a.cfg.SOCKS5Addr, clientID, a.cfg.ProxyToken, target)
 		if err != nil {
+			a.logError("connect_socks5_failed", "host", hostOnly, "client_id", clientID, "error", err.Error())
 			_, _ = clientConn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 			return
 		}
 		defer upstream.Close()
+		a.logEvent("connect_socks5", "host", hostOnly, "client_id", clientID)
 		if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 			return
 		}
@@ -82,11 +87,14 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		return
 	}
+	a.stats.mitmSessions.Add(1)
 	tlsConn := tls.Server(clientSrc, a.ca.tlsConfig(hostOnly))
 	if err := tlsConn.HandshakeContext(r.Context()); err != nil {
+		a.logError("connect_mitm_failed", "host", hostOnly, "error", err.Error())
 		return
 	}
 	defer tlsConn.Close()
+	a.logEvent("connect_mitm", "host", hostOnly, "sni", tlsConn.ConnectionState().ServerName)
 	a.serveConnHTTP(tlsConn, bufio.NewReader(tlsConn), "https", target)
 }
 

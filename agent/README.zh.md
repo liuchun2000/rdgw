@@ -278,12 +278,35 @@ volumes:
 - **mTLS / 通用 TCP / SSH**：加入 `bypass_hosts`；配了静态 client ID 时走 SOCKS5 透传，否则直连原始 TCP 目的。
 - **灰度建议**：先全量 bypass，逐个把无 TLS 失败日志的域名切到 MITM + 三头路由，以复用 `http.Transport` 连接池。
 
+## MITM 叶子证书缓存与淘汰
+
+agent 在 TLS 握手时按 SNI（透明模式无 SNI 时按原始目的 host）动态签发叶子证书，有效期 365 天。证书仅缓存在当前 agent 进程内存中，采用有界的 LRU + 空闲 TTL 策略：
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| 容量上限 | 4096 条 | 超限时按最近最少使用（LRU）淘汰，保证内存有界 |
+| 空闲 TTL | 24 小时 | 只清理距上次访问超过 24 小时的冷条目；持续有流量的域名不会因 TTL 到期被重签 |
+| 绝对年龄上限 | 300 天 | 即使一直活跃，也在证书临近 365 天有效期前强制重签一次 |
+
+对使用方的影响：
+
+- 稳定业务域名命中缓存时证书保持不变；缓存未命中、冷条目回收后重访、或达到 300 天绝对年龄时会签发新证书，叶子证书指纹随之变化。
+- 不要对 agent 签发的叶子证书做长期指纹 pinning；需要 pinning 时应使用 agent CA 的 SPKI 哈希，或把对应域名加入 `bypass_hosts` 保留端到端证书。
+- 随机或伪造 SNI 不会造成无界内存增长，但首次握手仍会产生一次 ECDSA 密钥生成与签名开销；冷条目在空闲 24 小时后回收，容量达到 4096 条时按 LRU 淘汰。
+- 缓存不跨 Pod 或 agent 重启共享：重启后清空并按需重新签发（CA 链不变），多副本各自独立缓存。
+
+上述阈值是当前版本的内置默认值，暂未通过配置项暴露。
+
 ## 并发与性能
 
-- MITM 叶子证书按 host 缓存，避免每次握手重新签发密钥；高并发下应调大 server 的 `-http-proxy-limit`（默认 256）与 `-socks5-limit`（默认 32，0 为不限）。
+- MITM 叶子证书缓存与淘汰策略见上一节；高并发下应调大 server 的 `-http-proxy-limit`（默认 256）与 `-socks5-limit`（默认 32，0 为不限）。
 - SOCKS5 无连接复用、每条连接常驻两个转发 goroutine，且长连接持续占用 `-socks5-limit` 名额；该上限应按「同时在线连接数」而非 QPS 估算。
 - 单个 rdgw client 与某个 server 实例之间复用一条 WS 隧道，所有虚拟连接共享该 TCP 连接；高并发场景应按区域部署多个 server 实例、让 client 分别接入，agent 侧按目标分发到不同 `server_addr`（当前配置文件为单 server 地址，多实例分发需在部署层用多个 Pod/配置分片实现）。
 - SSE 依赖响应逐块 flush；若 SSE 心跳间隔较长，需调大 server 的 `-http-idle-timeout`（默认 60s）或设为 0。WS 的 `101 Switching Protocols` 不受响应体空闲超时影响。
+
+## 可观测性
+
+agent 向 stderr 输出结构化 JSON 日志：每个转发的 HTTP 请求记录 `http_proxy` / `http_proxy_failed`（含 `mode`、`method`、`host`、`scheme`、`status`、`duration_ms`），隧道与直连记录 `connect_socks5`、`connect_mitm`、`transparent_socks5`、`transparent_mitm`、`transparent_direct` 等事件；每 60 秒输出一次 `agent stats` 汇总（`http_requests`、`http_failures`、`connect_tunnels`、`socks5_dials`、`mitm_sessions`、`direct_fallback`）。日志不记录 `X-Proxy-Token`、`Authorization`、`Cookie` 以及请求路径与查询串。
 
 ## 安全注意事项
 

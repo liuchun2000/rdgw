@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +32,11 @@ type agent struct {
 	sem             chan struct{}
 	dialTimeout     time.Duration
 	directTLSConfig *tls.Config // 直连兜底校验真实目标证书的可选配置，为空使用系统根证书
+
+	logger    *slog.Logger
+	stats     *agentStats
+	statsStop chan struct{}
+	closeOnce sync.Once
 }
 
 func newAgent(cfg config) (*agent, error) {
@@ -67,11 +74,32 @@ func newAgent(cfg config) (*agent, error) {
 		ResponseHeaderTimeout: headerTimeout,
 	}
 	transport.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
-	return &agent{cfg: cfg, serverHost: u.Host, ca: ca, transport: transport, sem: sem, dialTimeout: dialTimeout}, nil
+	a := &agent{
+		cfg: cfg, serverHost: u.Host, ca: ca, transport: transport, sem: sem, dialTimeout: dialTimeout,
+		logger: slog.Default(), stats: &agentStats{}, statsStop: make(chan struct{}),
+	}
+	go a.reportStatsLoop()
+	return a, nil
+}
+
+func (a *agent) reportStatsLoop() {
+	ticker := time.NewTicker(agentStatsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			a.stats.logSnapshot(a.logger)
+		case <-a.statsStop:
+			return
+		}
+	}
 }
 
 func (a *agent) close() {
-	a.transport.CloseIdleConnections()
+	a.closeOnce.Do(func() {
+		close(a.statsStop)
+		a.transport.CloseIdleConnections()
+	})
 }
 
 func (a *agent) acquire() func() {
@@ -200,6 +228,15 @@ func hopByHopHeaders(hdr http.Header, keepUpgrade bool) map[string]bool {
 	return skip
 }
 
+// safeError 剥离 net/url.Error 携带的请求 URL，避免把路径与查询串写入日志。
+func safeError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Op + ": " + ue.Err.Error()
+	}
+	return err.Error()
+}
+
 func readCloserOf(r io.Reader) io.ReadCloser {
 	if r == nil {
 		return nil
@@ -224,13 +261,21 @@ func (a *agent) proxyRoundTrip(ctx context.Context, origScheme, origHost, path, 
 
 // serveHTTP 处理标准 net/http 入站请求（显式代理的明文请求）。
 func (a *agent) serveHTTP(w http.ResponseWriter, req *http.Request, origScheme, origHost string) {
+	start := time.Now()
 	resp, err := a.proxyRoundTrip(req.Context(), origScheme, origHost, req.URL.Path, req.URL.RawPath, req.URL.RawQuery,
 		req.Method, req.Header, req.Body, req.ContentLength)
 	if err != nil {
+		a.stats.httpFailures.Add(1)
+		a.logError("http_proxy_failed", "mode", a.cfg.Mode, "method", req.Method, "host", origHost,
+			"scheme", origScheme, "status", http.StatusBadGateway,
+			"duration_ms", time.Since(start).Milliseconds(), "error", safeError(err))
 		http.Error(w, "rdgw proxy failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
+	a.stats.httpRequests.Add(1)
+	a.logEvent("http_proxy", "mode", a.cfg.Mode, "method", req.Method, "host", origHost,
+		"scheme", origScheme, "status", resp.StatusCode, "duration_ms", time.Since(start).Milliseconds())
 	writeResponseHTTP(w, req.Header, resp)
 }
 
@@ -314,12 +359,20 @@ func (a *agent) forwardOneHTTPRequest(conn net.Conn, req *http.Request, defaultS
 	if scheme == "" {
 		scheme = "http"
 	}
+	start := time.Now()
 	resp, err := a.proxyRoundTrip(req.Context(), scheme, origHost, req.URL.Path, req.URL.RawPath, req.URL.RawQuery,
 		req.Method, req.Header, req.Body, req.ContentLength)
 	if err != nil {
+		a.stats.httpFailures.Add(1)
+		a.logError("http_proxy_failed", "mode", a.cfg.Mode, "method", req.Method, "host", origHost,
+			"scheme", scheme, "status", http.StatusBadGateway,
+			"duration_ms", time.Since(start).Milliseconds(), "error", safeError(err))
 		_ = writeSimpleResponse(conn, http.StatusBadGateway, "rdgw proxy failed: "+err.Error())
 		return true
 	}
+	a.stats.httpRequests.Add(1)
+	a.logEvent("http_proxy", "mode", a.cfg.Mode, "method", req.Method, "host", origHost,
+		"scheme", scheme, "status", resp.StatusCode, "duration_ms", time.Since(start).Milliseconds())
 	done := writeResponseConn(conn, req.Header, resp)
 	closeBody := resp.Body.Close
 	_ = closeBody()
