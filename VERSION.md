@@ -4,6 +4,7 @@ The current supported release lines are:
 
 | RemoteDialer Branch | RemoteDialer Minor version
 |---------------------|------------------------------------|
+| main                | v0.8
 | after fork main     | v0.7(customize start)
 | before fork main    | v0.6
 | release/v0.5        | v0.5
