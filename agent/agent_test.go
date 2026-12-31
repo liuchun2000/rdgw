@@ -75,6 +75,12 @@ func (f *fakeRdgw) lastSOCKS() string {
 	return f.socksSeen[len(f.socksSeen)-1]
 }
 
+func (f *fakeRdgw) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.seen)
+}
+
 func (f *fakeRdgw) resolveTarget(scheme, hostAuthority string) (string, string) {
 	scheme = strings.ToLower(scheme)
 	host, port, err := net.SplitHostPort(hostAuthority)
@@ -126,7 +132,7 @@ func (f *fakeRdgw) dispatch(w http.ResponseWriter, r *http.Request) {
 	upstream := &url.URL{Scheme: upstreamScheme, Host: hostPort}
 	proxy := &httputil.ReverseProxy{
 		Transport: &http.Transport{
-			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig:    &tls.Config{InsecureSkipVerify: true},
 			DisableCompression: true,
 		},
 		FlushInterval: -1,
@@ -313,6 +319,43 @@ func TestExplicitProxyHTTPHeadersAndSpoofPrevention(t *testing.T) {
 			t.Fatalf("routing header %s leaked to upstream", h)
 		}
 	}
+}
+
+func TestWriteResponseConnChunked(t *testing.T) {
+	payload := bytes.Repeat([]byte("large-response-"), 1024)
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	resp := &http.Response{
+		StatusCode:       http.StatusOK,
+		ProtoMajor:       1,
+		ProtoMinor:       1,
+		Header:           http.Header{"Content-Type": []string{"application/octet-stream"}},
+		ContentLength:    -1,
+		TransferEncoding: []string{"chunked"},
+		Body:             io.NopCloser(bytes.NewReader(payload)),
+	}
+	done := make(chan struct{})
+	go func() {
+		writeResponseConn(serverConn, http.Header{}, resp)
+		close(done)
+	}()
+
+	got, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	body, err := io.ReadAll(got.Body)
+	if err != nil {
+		t.Fatalf("read chunked response: %v", err)
+	}
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("body length = %d, want %d", len(body), len(payload))
+	}
+	<-done
 }
 
 func TestExplicitProxyHTTPSMITM(t *testing.T) {
@@ -605,5 +648,186 @@ func TestConfigRulesAndHelpers(t *testing.T) {
 	}
 	if routeScheme("https", true) != "wss" || routeScheme("http", true) != "ws" || routeScheme("https", false) != "https" {
 		t.Fatal("routeScheme failed")
+	}
+}
+
+func TestTrustClientIDHeaderAndValidation(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Mode = "transparent"
+	cfg.ServerAddr = "http://127.0.0.1:8124"
+	cfg.SOCKS5Addr = "127.0.0.1:2222"
+	cfg.ProxyToken = testToken
+	cfg.AutoCA = true
+	cfg.TrustClientIDHeader = true
+	cfg.DirectWithoutClientID = true
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("expected valid config without static client ID: %v", err)
+	}
+	if id, ok := cfg.resolveClientID("any.internal", "/"); !ok || id != clientIDFromHeader {
+		t.Fatalf("expected header placeholder for pre-decryption gate, got %q %v", id, ok)
+	}
+	a := &agent{cfg: cfg}
+	if id, ok := a.resolveRequestClientID(http.Header{clientIDHeader: []string{"foo"}}, "any.internal", "/"); !ok || id != "foo" {
+		t.Fatalf("app header not honored: %q %v", id, ok)
+	}
+	dup := http.Header{clientIDHeader: []string{"foo", "bar"}}
+	if _, ok := a.resolveRequestClientID(dup, "any.internal", "/"); ok {
+		t.Fatal("duplicate client ID header must be rejected")
+	}
+	if _, ok := a.resolveRequestClientID(http.Header{clientIDHeader: []string{"bad/id"}}, "any.internal", "/"); ok {
+		t.Fatal("invalid client ID header must be rejected")
+	}
+	if _, ok := a.resolveRequestClientID(http.Header{}, "any.internal", "/"); ok {
+		t.Fatal("missing client ID must not fall back to header placeholder")
+	}
+
+	cfg.TrustClientIDHeader = false
+	cfg.DefaultClientID = "region-a"
+	a.cfg = cfg
+	if id, ok := a.resolveRequestClientID(http.Header{clientIDHeader: []string{"foo"}}, "any.internal", "/"); !ok || id != "region-a" {
+		t.Fatalf("forged header must be ignored when trust is disabled: %q %v", id, ok)
+	}
+	cfg.DefaultClientID = ""
+	cfg.DirectWithoutClientID = false
+	cfg.TrustClientIDHeader = true
+	if err := cfg.validate(); err == nil {
+		t.Fatal("expected validation error without static ID or direct fallback")
+	}
+	cfg.Mode = "proxy"
+	cfg.DirectWithoutClientID = true
+	if err := cfg.validate(); err == nil {
+		t.Fatal("proxy mode must require static client ID for CONNECT")
+	}
+}
+
+func TestTransparentDirectFallback(t *testing.T) {
+	plainUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("upstream:" + r.URL.Path))
+	}))
+	defer plainUpstream.Close()
+	tlsUp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("tls-upstream:" + r.URL.Path))
+	}))
+	defer tlsUp.Close()
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+	go func() {
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+
+	f := newFakeRdgw(t, map[string]string{
+		"svc.internal": strings.TrimPrefix(plainUpstream.URL, "http://"),
+		"tls.internal": strings.TrimPrefix(tlsUp.URL, "https://"),
+	})
+	cfg := baseConfig(f)
+	cfg.Mode = "transparent"
+	cfg.DefaultClientID = ""
+	cfg.TrustClientIDHeader = true
+	cfg.DirectWithoutClientID = true
+
+	var mu sync.Mutex
+	var dst string
+	savedLookup := lookupOriginalDst
+	lookupOriginalDst = func(net.Conn) (string, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return dst, true
+	}
+	t.Cleanup(func() { lookupOriginalDst = savedLookup })
+	setDst := func(d string) {
+		mu.Lock()
+		dst = d
+		mu.Unlock()
+	}
+
+	a, listen := startTestAgent(t, cfg)
+	agentRoots := x509.NewCertPool()
+	agentRoots.AddCert(tlsUp.Certificate())
+	a.directTLSConfig = &tls.Config{RootCAs: agentRoots}
+	appRoots := x509.NewCertPool()
+	appRoots.AppendCertsFromPEM(a.ca.certPEM)
+
+	plainHost := strings.TrimPrefix(plainUpstream.URL, "http://")
+	tlsHost := strings.TrimPrefix(tlsUp.URL, "https://")
+
+	// 明文 HTTP 带合法 client ID：仍经 rdgw 三头路由。
+	setDst(plainHost)
+	conn, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(conn, "GET /p HTTP/1.1\r\nHost: svc.internal\r\n%s: foo\r\nConnection: close\r\n\r\n", clientIDHeader)
+	raw, _ := io.ReadAll(conn)
+	_ = conn.Close()
+	if !strings.Contains(string(raw), "upstream:/p") || f.lastHeaders().Get(clientIDHeader) != "foo" {
+		t.Fatalf("app header routing failed: %q headers=%v", raw, f.lastHeaders())
+	}
+
+	// 明文 HTTP 不带 client ID：按 SO_ORIG_DST 直连原始目标。
+	count := f.requestCount()
+	setDst(plainHost)
+	conn, err = net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(conn, "GET /p HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", plainHost)
+	raw, _ = io.ReadAll(conn)
+	_ = conn.Close()
+	if !strings.Contains(string(raw), "upstream:/p") || f.requestCount() != count {
+		t.Fatalf("plain direct fallback failed: %q", raw)
+	}
+
+	// 非 HTTP 字节流：原样直连中继。
+	count = f.requestCount()
+	setDst(rawLn.Addr().String())
+	conn, err = net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = conn.Write([]byte("PING-NON-HTTP"))
+	_ = conn.(*net.TCPConn).CloseWrite()
+	raw, _ = io.ReadAll(conn)
+	_ = conn.Close()
+	if string(raw) != "PING-NON-HTTP" || f.requestCount() != count {
+		t.Fatalf("raw direct fallback failed: %q", raw)
+	}
+
+	// HTTPS 带合法 client ID：MITM 解密后经 rdgw，Rdgw-Scheme 保持 https。
+	setDst(tlsHost)
+	tlsConn, err := tls.Dial("tcp", listen, &tls.Config{ServerName: "tls.internal", RootCAs: appRoots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(tlsConn, "GET /t HTTP/1.1\r\nHost: tls.internal\r\n%s: foo\r\nConnection: close\r\n\r\n", clientIDHeader)
+	raw, _ = io.ReadAll(tlsConn)
+	_ = tlsConn.Close()
+	if !strings.Contains(string(raw), "tls-upstream:/t") || f.lastHeaders().Get(schemeHeader) != "https" || f.lastHeaders().Get(clientIDHeader) != "foo" {
+		t.Fatalf("https app header routing failed: %q headers=%v", raw, f.lastHeaders())
+	}
+
+	// HTTPS 不带 client ID：MITM 解密后向真实目标重新发起 TLS 并桥接明文。
+	count = f.requestCount()
+	setDst(tlsHost)
+	tlsConn, err = tls.Dial("tcp", listen, &tls.Config{ServerName: "example.com", RootCAs: appRoots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(tlsConn, "GET /t HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+	raw, _ = io.ReadAll(tlsConn)
+	_ = tlsConn.Close()
+	if !strings.Contains(string(raw), "tls-upstream:/t") || f.requestCount() != count {
+		t.Fatalf("https direct fallback failed: %q", raw)
 	}
 }

@@ -21,25 +21,32 @@ type clientIDRule struct {
 	ClientID   string   `json:"client_id"`
 }
 
+// clientIDFromHeader 是信任应用头模式下的内部占位 ID，
+// 仅用于通过 TLS/CONNECT 解密前的静态路由门槛，绝不会发往 rdgw server。
+const clientIDFromHeader = "__rdgw_from_header__"
+
 // config 是 side-agent 的静态配置。
-// 路由信息（client/scheme/host）由 agent 从原始请求推导并注入，调用方无需改动。
+// scheme/host 由 agent 从原始请求推导并注入；client ID 默认同样由静态规则推导，
+// 仅在 trust_client_id_header 开启时才采用调用方请求中的 Rdgw-Client-Id。
 type config struct {
-	Listen                string          `json:"listen"`
-	Mode                  string          `json:"mode"` // proxy | transparent
-	ServerAddr            string          `json:"server_addr"`
-	SOCKS5Addr            string          `json:"socks5_addr"`
-	ProxyToken            string          `json:"proxy_token"`
-	DefaultClientID       string          `json:"default_client_id"`
-	ClientIDRules         []clientIDRule  `json:"client_id_rules"`
-	BypassHosts           []string        `json:"bypass_hosts"`
-	MITM                  bool            `json:"mitm"`
-	CAFile                string          `json:"ca_file"`
-	CAKeyFile             string          `json:"ca_key_file"`
-	AutoCA                bool            `json:"auto_ca"`
-	CAMirrorFile          string          `json:"ca_mirror_file"`
-	MaxConcurrent         int             `json:"max_concurrent"`
-	ResponseHeaderTimeout string          `json:"response_header_timeout"`
-	DialTimeout           string          `json:"dial_timeout"`
+	Listen                string         `json:"listen"`
+	Mode                  string         `json:"mode"` // proxy | transparent
+	ServerAddr            string         `json:"server_addr"`
+	SOCKS5Addr            string         `json:"socks5_addr"`
+	ProxyToken            string         `json:"proxy_token"`
+	DefaultClientID       string         `json:"default_client_id"`
+	ClientIDRules         []clientIDRule `json:"client_id_rules"`
+	TrustClientIDHeader   bool           `json:"trust_client_id_header"`
+	DirectWithoutClientID bool           `json:"direct_without_client_id"`
+	BypassHosts           []string       `json:"bypass_hosts"`
+	MITM                  bool           `json:"mitm"`
+	CAFile                string         `json:"ca_file"`
+	CAKeyFile             string         `json:"ca_key_file"`
+	AutoCA                bool           `json:"auto_ca"`
+	CAMirrorFile          string         `json:"ca_mirror_file"`
+	MaxConcurrent         int            `json:"max_concurrent"`
+	ResponseHeaderTimeout string         `json:"response_header_timeout"`
+	DialTimeout           string         `json:"dial_timeout"`
 
 	ConfigFile string `json:"-"`
 }
@@ -70,6 +77,8 @@ func loadConfig(args []string) (config, error) {
 	caKeyFile := fs.String("ca-key-file", "", "override CA private key PEM path")
 	autoCA := fs.String("auto-ca", "", "override auto CA generation: true|false")
 	caMirrorFile := fs.String("ca-mirror-file", "", "override generated CA certificate output path")
+	trustClientIDHeader := fs.String("trust-client-id-header", "", "override trusting caller Rdgw-Client-Id header: true|false")
+	directWithoutClientID := fs.String("direct-without-client-id", "", "override direct connection fallback when no client ID: true|false")
 	maxConcurrent := fs.Int("max-concurrent", 0, "override max concurrent connections")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
@@ -128,6 +137,20 @@ func loadConfig(args []string) (config, error) {
 	if *caMirrorFile != "" {
 		cfg.CAMirrorFile = *caMirrorFile
 	}
+	if *trustClientIDHeader != "" {
+		v, err := strconv.ParseBool(*trustClientIDHeader)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid -trust-client-id-header: %w", err)
+		}
+		cfg.TrustClientIDHeader = v
+	}
+	if *directWithoutClientID != "" {
+		v, err := strconv.ParseBool(*directWithoutClientID)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid -direct-without-client-id: %w", err)
+		}
+		cfg.DirectWithoutClientID = v
+	}
 	if *maxConcurrent > 0 {
 		cfg.MaxConcurrent = *maxConcurrent
 	}
@@ -155,8 +178,16 @@ func (c config) validate() error {
 	if _, _, err := net.SplitHostPort(c.SOCKS5Addr); err != nil {
 		return fmt.Errorf("invalid socks5_addr %q: %w", c.SOCKS5Addr, err)
 	}
-	if c.DefaultClientID == "" && len(c.ClientIDRules) == 0 {
-		return errors.New("default_client_id or client_id_rules is required")
+	// 信任调用方 Rdgw-Client-Id 时允许不配静态规则；但 CONNECT 与 TLS 透明拦截
+	// 在解密前看不到应用请求头，这类流量需要静态规则或直连兜底。
+	if !c.TrustClientIDHeader && !c.hasStaticClientID() {
+		return errors.New("default_client_id or client_id_rules is required (unless trust_client_id_header is true)")
+	}
+	if !c.hasStaticClientID() && !c.DirectWithoutClientID {
+		return errors.New("default_client_id or client_id_rules is required for CONNECT/TLS pre-decryption routing (or enable direct_without_client_id)")
+	}
+	if c.Mode == "proxy" && !c.hasStaticClientID() {
+		return errors.New("proxy mode requires default_client_id or client_id_rules for CONNECT routing")
 	}
 	if c.DefaultClientID != "" && !validClientID(c.DefaultClientID) {
 		return fmt.Errorf("invalid default_client_id %q", c.DefaultClientID)
@@ -254,8 +285,15 @@ func matchHostPattern(pattern, host string) bool {
 	}
 }
 
+func (c config) hasStaticClientID() bool {
+	return c.DefaultClientID != "" || len(c.ClientIDRules) > 0
+}
+
 // resolveClientID 按顺序匹配规则，未命中时使用默认 client ID。
 // path 为原始请求路径，用于同域不同业务按需分流到不同区域。
+// 透明模式下若没有任何静态 ID 且开启应用头信任与直连兜底，返回内部占位值
+// 仅用于通过解密前门槛；后续由 forward.go 从解密后的请求头解析真实 client ID，
+// 未带合法头时则直连原始目的。
 func (c config) resolveClientID(host, path string) (string, bool) {
 	for _, r := range c.ClientIDRules {
 		if r.PathPrefix != "" && !strings.HasPrefix(path, r.PathPrefix) {
@@ -267,7 +305,13 @@ func (c config) resolveClientID(host, path string) (string, bool) {
 			}
 		}
 	}
-	return c.DefaultClientID, c.DefaultClientID != ""
+	if c.DefaultClientID != "" {
+		return c.DefaultClientID, true
+	}
+	if c.Mode == "transparent" && c.TrustClientIDHeader && c.DirectWithoutClientID {
+		return clientIDFromHeader, true
+	}
+	return "", false
 }
 
 func (c config) shouldBypassMITM(host string) bool {

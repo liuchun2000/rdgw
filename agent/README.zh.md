@@ -41,6 +41,23 @@ go test -race ./...
 go build -o rdgw-agent .
 ```
 
+### Docker 镜像
+
+```bash
+cd agent
+docker build -t your-registry/rdgw-agent:latest .
+```
+
+`Dockerfile` 采用多阶段静态编译，默认以 `golang:1.27.5-alpine3.25` 作为构建与运行基础镜像（本地已有该镜像时可离线构建）；如需更小的运行镜像，可加 `--build-arg RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot`。容器以 UID 10001 运行（与 InitContainer 的 `--uid-owner 10001` 排除规则一致）。iptables 重定向仍由 InitContainer（`alpine:3.20`）在 Pod 启动阶段完成，agent 容器无需 `NET_ADMIN`：
+
+```bash
+docker run --rm -p 18080:18080 \
+  -v "$PWD/agent.json:/etc/rdgw-agent/agent.json:ro" \
+  -e RDGW_PROXY_TOKEN \
+  your-registry/rdgw-agent:latest \
+  -config /etc/rdgw-agent/agent.json
+```
+
 配置文件示例（可用命令行参数覆盖同名字段）：
 
 ```json
@@ -49,13 +66,8 @@ go build -o rdgw-agent .
   "mode": "transparent",
   "server_addr": "http://10.0.0.10:8124",
   "socks5_addr": "10.0.0.10:2222",
-  "proxy_token": "optional-in-config-use-env-in-k8s",
-  "default_client_id": "region-a",
-  "client_id_rules": [
-    { "hosts": ["*.bank.internal"], "client_id": "secure-region" },
-    { "hosts": ["api.internal"], "path_prefix": "/v2/", "client_id": "region-c" }
-  ],
-  "bypass_hosts": ["*.pinned.example", "10.0.0.0/8"],
+  "trust_client_id_header": true,
+  "direct_without_client_id": true,
   "mitm": true,
   "ca_file": "/etc/rdgw-agent/ca.crt",
   "ca_key_file": "/etc/rdgw-agent/ca.key",
@@ -72,8 +84,10 @@ go build -o rdgw-agent .
 | `server_addr` | rdgw server 明文 HTTP 代理入口地址（`-proxy-listen`） |
 | `socks5_addr` | rdgw server SOCKS5 地址（`-socks5-listen`），用于 bypass 与 CONNECT 明文隧道 |
 | `proxy_token` | 调用方 token；K8s 中推荐通过环境变量 `RDGW_PROXY_TOKEN` 或 `-proxy-token` 注入 |
-| `default_client_id` / `client_id_rules` | 目标 host（精确、`*.后缀`、CIDR）与可选路径前缀到区域 client ID 的映射，按顺序匹配 |
-| `bypass_hosts` | 跳过 MITM、走 SOCKS5 透传的 host 模式 |
+| `default_client_id` / `client_id_rules` | 可选的静态兜底 client ID（按 host 精确/`*.后缀`/CIDR 与可选路径前缀顺序匹配），用于解密前、CONNECT、`bypass_hosts`/SOCKS5 路径以及应用未带请求头时；推荐的应用头驱动配置可完全省略 |
+| `trust_client_id_header` | 为 `true` 时优先采用应用请求中的单个合法 `Rdgw-Client-Id`，静态规则只作回退；重复或非法值直接拒绝，不静默替换 |
+| `direct_without_client_id` | 仅透明模式：未带合法 client ID 或流量非 HTTP 时，按 `SO_ORIG_DST` 直连原始目的，而不是返回 502/关闭连接 |
+| `bypass_hosts` | 跳过 MITM 的 host 模式；配了静态 client ID 时走 SOCKS5 透传，否则直连原始目的 |
 | `mitm` | `false` 时所有 TLS 均走 SOCKS5；此时无需 CA |
 | `ca_file` / `ca_key_file` | 自签 MITM CA 的 PEM 证书与私钥；`IsCA` 必须为 true |
 | `auto_ca` / `ca_mirror_file` | 未提供 CA 时自动生成 ECDSA P-256 自签 CA，并把公钥证书写入 `ca_mirror_file` 供信任注入（开发与测试用） |
@@ -81,6 +95,16 @@ go build -o rdgw-agent .
 | `response_header_timeout` / `dial_timeout` | 响应头超时与到 server 的拨号超时，默认 `120s` / `10s`；不设整体请求超时以保证 SSE/WS 长连接 |
 
 `Rdgw-Client-Id` 需为 1–128 字节、无空白/控制字符及 `/ \ ? #`，与 server 校验及 SOCKS5 用户名上限一致。
+
+### 路由语义（透明模式）
+
+按上面的配置，已有应用通过 `Rdgw-Client-Id` 按请求指定目标区域，`default_client_id` 与 `client_id_rules` 均可完全省略：
+
+- 带合法 `Rdgw-Client-Id` 的请求经 rdgw 转发；HTTPS/WSS/SSE 先由 agent 用注入的 CA 终止 TLS，读到解密后的头再按 `Rdgw-Scheme: https|wss` 转发。
+- 不带合法 client ID 的请求（以及数据库、MQ 等非 HTTP 字节流）按 `SO_ORIG_DST` 直连原始目的，不经 rdgw；解密后的 HTTPS 会向真实目标重新发起 TLS，因此 agent 需信任目标证书且请求需要带 SNI。
+- CONNECT、`bypass_hosts`、`mitm: false` 拿不到应用头，未配静态 `default_client_id`/`client_id_rules` 时同样直接 TCP 连原始目的（不走 SOCKS5）；显式 `proxy` 模式仍要求配置静态 client ID 规则。
+- 若同时保留 `default_client_id` / `client_id_rules`，它们只在应用未带头时作为回退，并为解密前、CONNECT 与 SOCKS5 路径提供静态 client ID。
+- 该兜底依赖 Linux iptables `REDIRECT` 的 `SO_ORIG_DST`，且 agent 自身出站仍需按 UID 排除以防回环。
 
 ## 显式代理模式（快速验证）
 
@@ -124,9 +148,17 @@ spec:
 - Node.js：`NODE_EXTRA_CA_CERTS`
 - Python certifi：`REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`
 
+若集群未部署 cert-manager / trust-manager，可在 InitContainer 末尾合并 CA bundle 并通过覆盖挂载让业务容器默认信任，见「3. 用 InitContainer 完成 CA 合并与覆盖绑定」。
+
 ### 2. Pod 内 InitContainer 设置 iptables 重定向
 
-为 agent 容器设置固定 `runAsUser: 10001`，使 InitContainer 可以按 UID 排除 agent 自身出站，避免回环；同时排除本地集群网段（Pod CIDR 与 Service CIDR）、rdgw server 地址、loopback 与云元数据地址。这样数据库、Kafka、MQ 等集群内依赖按本地网段直连，只有访问其他 rdgw client 内网（非本地网段）的流量才进入 agent：
+为 agent 容器设置固定 `runAsUser: 10001`，使 InitContainer 可以按 UID 排除 agent 自身出站，避免回环；同时排除本地集群网段（Pod CIDR 与 Service CIDR）、rdgw server 地址、loopback 与云元数据地址。这样数据库、Kafka、MQ 等集群内依赖按本地网段直连，只有访问其他 rdgw client 内网（非本地网段）的流量才进入 agent。
+
+`/etc/rdgw-agent/agent.json` 需要由前面「构建与配置」中的 JSON 示例按实际环境（server 地址、CA 路径以及可选的静态/bypass 规则）保存为 `agent.json` 后，用 ConfigMap 挂载进来；`proxy_token` 不要写进 ConfigMap，按如下方式通过 Secret 注入环境变量。若配置中指定了 `ca_file` / `ca_key_file`，还需把 CA Secret 一并挂载到 `/etc/rdgw-agent`：
+
+```bash
+kubectl -n <namespace> create configmap rdgw-agent-config --from-file=agent.json=./agent.json
+```
 
 ```yaml
 initContainers:
@@ -140,13 +172,20 @@ initContainers:
       - |
         iptables -t nat -N RDGW_AGENT || true
         iptables -t nat -F RDGW_AGENT
-        iptables -t nat -A OUTPUT -p tcp -j RDGW_AGENT
+        iptables -t nat -C OUTPUT -p tcp -j RDGW_AGENT 2>/dev/null || \
+          iptables -t nat -I OUTPUT 1 -p tcp -j RDGW_AGENT
         iptables -t nat -A RDGW_AGENT -m owner --uid-owner 10001 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 127.0.0.0/8 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 169.254.169.254/32 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 10.233.0.0/16 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 10.96.0.0/12 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 10.0.0.10/32 -j RETURN
+        # Linux <4.18 下 iptables-nft 需注册 PREROUTING/POSTROUTING NAT 钩子，
+        # 以完成 OUTPUT REDIRECT 的回包 NAT 绑定；RETURN 不改变流量。
+        iptables -t nat -C PREROUTING -j RETURN 2>/dev/null || \
+          iptables -t nat -A PREROUTING -j RETURN
+        iptables -t nat -C POSTROUTING -j RETURN 2>/dev/null || \
+          iptables -t nat -A POSTROUTING -j RETURN
         iptables -t nat -A RDGW_AGENT -p tcp -j REDIRECT --to-ports 18080
 containers:
   - name: rdgw-agent
@@ -163,6 +202,10 @@ containers:
     volumeMounts:
       - name: agent-config
         mountPath: /etc/rdgw-agent
+volumes:
+  - name: agent-config
+    configMap:
+      name: rdgw-agent-config
 ```
 
 要点：
@@ -171,14 +214,57 @@ containers:
 - `10.233.0.0/16` 与 `10.96.0.0/12` 分别示例 Pod CIDR 与 Service ClusterIP CIDR，需替换为实际集群网段（Headless Service 解析为 Pod IP，由 Pod CIDR 覆盖；ClusterIP 由 Service CIDR 覆盖）。同时排除两者可避免 kube-proxy 在 `nat/OUTPUT` 先将 ClusterIP DNAT 为 Pod IP 导致按 Service CIDR 匹配失效。集群节点 IP 网段如需直连也应一并 `RETURN`。
 - **网段不重叠是前提**：server 侧 K8s 的 Pod/Service CIDR 不得与任何 rdgw client 内网网段重叠，否则访问该 client 的目标 IP 会被本地网段规则放行、无法进入 agent；地址规划阶段应为 server 侧分配独立网段。
 - `REDIRECT` 在 Linux 下由 agent 通过 `SO_ORIG_DST` 读取原始目的 IP:Port，避免非 443 端口被误判；非 Linux 平台回退到 `SNI:443`。
+- Linux <4.18 内核使用 `iptables-nft` 时，需要注册空的 `PREROUTING`/`POSTROUTING` NAT 钩子，否则 `OUTPUT` 的 `REDIRECT` 虽命中规则但 TCP 握手会超时；这两条 `RETURN` 不改变流量，且不需要调整 `ip_forward`、`route_localnet` 或 `rp_filter`，也不需要特权 initContainer。同一 netns 内不要混用 `iptables-legacy` 与 `iptables-nft` 的 NAT 规则：4.18 前内核无法同时注册两套 NAT 钩子。
 - UDP（DNS）、ICMP、Unix domain socket、HTTP/3（QUIC/UDP 443）不受 TCP 重定向影响。
 - `PodSecurity restricted` 会禁止 `NET_ADMIN`；此时可改用 Istio CNI / Cilium 在节点侧完成重定向，或只采用显式代理模式。
 - 同一 netns 内具备 `CAP_NET_ADMIN` 的容器可自行删除规则，因此不要把 sidecar 拦截当作强安全边界，应配合 `NetworkPolicy` 限制出站。
 
+### 3. 用 InitContainer 完成 CA 合并与覆盖绑定（不依赖 trust-manager）
+
+在第 2 节 InitContainer 的 iptables 规则末尾追加 CA 合并，并把结果通过卷挂载覆盖业务容器的默认信任库。以下为相对第 2 节新增的部分：
+
+```yaml
+initContainers:
+  - name: rdgw-agent-iptables
+    # securityContext / command 与第 2 节相同，iptables 规则保持不变，末尾追加：
+    args:
+      - |
+        # 保留第 2 节的全部 iptables 规则，在其后追加下面这一行
+        cat /etc/ssl/certs/ca-certificates.crt /rdgw-ca/ca.crt > /ca-bundle/ca-certificates.crt
+    volumeMounts:
+      - name: agent-ca-public
+        mountPath: /rdgw-ca
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
+containers:
+  - name: <业务容器>
+    volumeMounts:
+      - name: ca-bundle
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+        readOnly: true
+volumes:
+  - name: agent-ca-public
+    secret:
+      secretName: rdgw-agent-ca-public   # 含 ca.crt，与 agent.json 中 ca_file 指向的公钥证书一致
+  - name: ca-bundle
+    emptyDir: {}
+```
+
+**证书覆盖绑定的作用**：curl/OpenSSL 等默认从 `/etc/ssl/certs/ca-certificates.crt` 加载信任锚点；用 `subPath` 把合并后的 bundle（InitContainer 系统 CA + agent MITM CA）挂载到该路径，业务容器内所有进程就默认信任 agent 的 MITM CA，访问 `https://...` 时无需 `--cacert` 或 `CURL_CA_BUNDLE`/`SSL_CERT_FILE` 等环境变量，且只覆盖这一个文件，不影响 `/etc/ssl/certs` 下的哈希链接。
+
+要点：
+
+- InitContainer 与业务容器不共享 rootfs，必须在 InitContainer 中把合并结果写到共享 `emptyDir`，再由业务容器挂载；直接在 InitContainer 里改 `/etc/ssl/certs/ca-certificates.crt` 对业务容器无效。
+- InitContainer 先于 agent 启动，此时 `auto_ca` 的 `ca_mirror_file` 尚未生成，因此该方案必须使用固定的 `ca_file` / `ca_key_file`，并把同一 CA 的公钥证书挂给 InitContainer；`auto_ca` 每次启动都会重建 CA，会导致已注入的信任失效。
+- bundle 中的系统 CA 来自 InitContainer 镜像（`alpine:3.20`）；业务镜像若自带额外企业根证书，需一并合入 `cat` 命令。Java/Node.js/Python 等运行时仍按各自的信任库读取，必要时配合 `JAVA_TOOL_OPTIONS` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE`。
+- 该挂载对同一 Pod 内挂载了它的所有业务容器生效；多命名空间大规模部署建议使用第 1 节的 trust-manager Bundle，可自动分发与更新 CA。
+
 ## pinning、mTLS 与失败处理
 
-- **证书锁定（SSL Pinning）**：动态签发的叶子证书无法通过应用内的公钥指纹校验。把对应域名加入 `bypass_hosts`（支持 `*.suffix` 与 CIDR），agent 将走 SOCKS5 透传，真实证书原样返回，pin 校验通过。自建应用也可把 pin 改为 agent CA 的 SPKI SHA-256 哈希（Android `network_security_config.xml` 中 `<certificates src="@raw/agent_ca" overridePins="true"/>` 可仅对该 CA 跳过 pinning）。
-- **mTLS / 通用 TCP / SSH**：加入 `bypass_hosts` 走 SOCKS5 透传。
+- **证书锁定（SSL Pinning）**：动态签发的叶子证书无法通过应用内的公钥指纹校验。把对应域名加入 `bypass_hosts`（支持 `*.suffix` 与 CIDR），agent 跳过 MITM，真实证书原样返回，pin 校验通过；配了静态 `default_client_id`/`client_id_rules` 时走 SOCKS5 透传，未配时直连原始目的。自建应用也可把 pin 改为 agent CA 的 SPKI SHA-256 哈希（Android `network_security_config.xml` 中 `<certificates src="@raw/agent_ca" overridePins="true"/>` 可仅对该 CA 跳过 pinning）。
+- **mTLS / 通用 TCP / SSH**：加入 `bypass_hosts`；配了静态 client ID 时走 SOCKS5 透传，否则直连原始 TCP 目的。
 - **灰度建议**：先全量 bypass，逐个把无 TLS 失败日志的域名切到 MITM + 三头路由，以复用 `http.Transport` 连接池。
 
 ## 并发与性能
