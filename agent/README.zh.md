@@ -148,6 +148,8 @@ spec:
 - Node.js：`NODE_EXTRA_CA_CERTS`
 - Python certifi：`REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`
 
+若集群未部署 cert-manager / trust-manager，可在 InitContainer 末尾合并 CA bundle 并通过覆盖挂载让业务容器默认信任，见「3. 用 InitContainer 完成 CA 合并与覆盖绑定」。
+
 ### 2. Pod 内 InitContainer 设置 iptables 重定向
 
 为 agent 容器设置固定 `runAsUser: 10001`，使 InitContainer 可以按 UID 排除 agent 自身出站，避免回环；同时排除本地集群网段（Pod CIDR 与 Service CIDR）、rdgw server 地址、loopback 与云元数据地址。这样数据库、Kafka、MQ 等集群内依赖按本地网段直连，只有访问其他 rdgw client 内网（非本地网段）的流量才进入 agent。
@@ -216,6 +218,48 @@ volumes:
 - UDP（DNS）、ICMP、Unix domain socket、HTTP/3（QUIC/UDP 443）不受 TCP 重定向影响。
 - `PodSecurity restricted` 会禁止 `NET_ADMIN`；此时可改用 Istio CNI / Cilium 在节点侧完成重定向，或只采用显式代理模式。
 - 同一 netns 内具备 `CAP_NET_ADMIN` 的容器可自行删除规则，因此不要把 sidecar 拦截当作强安全边界，应配合 `NetworkPolicy` 限制出站。
+
+### 3. 用 InitContainer 完成 CA 合并与覆盖绑定（不依赖 trust-manager）
+
+在第 2 节 InitContainer 的 iptables 规则末尾追加 CA 合并，并把结果通过卷挂载覆盖业务容器的默认信任库。以下为相对第 2 节新增的部分：
+
+```yaml
+initContainers:
+  - name: rdgw-agent-iptables
+    # securityContext / command 与第 2 节相同，iptables 规则保持不变，末尾追加：
+    args:
+      - |
+        # 保留第 2 节的全部 iptables 规则，在其后追加下面这一行
+        cat /etc/ssl/certs/ca-certificates.crt /rdgw-ca/ca.crt > /ca-bundle/ca-certificates.crt
+    volumeMounts:
+      - name: agent-ca-public
+        mountPath: /rdgw-ca
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
+containers:
+  - name: <业务容器>
+    volumeMounts:
+      - name: ca-bundle
+        mountPath: /etc/ssl/certs/ca-certificates.crt
+        subPath: ca-certificates.crt
+        readOnly: true
+volumes:
+  - name: agent-ca-public
+    secret:
+      secretName: rdgw-agent-ca-public   # 含 ca.crt，与 agent.json 中 ca_file 指向的公钥证书一致
+  - name: ca-bundle
+    emptyDir: {}
+```
+
+**证书覆盖绑定的作用**：curl/OpenSSL 等默认从 `/etc/ssl/certs/ca-certificates.crt` 加载信任锚点；用 `subPath` 把合并后的 bundle（InitContainer 系统 CA + agent MITM CA）挂载到该路径，业务容器内所有进程就默认信任 agent 的 MITM CA，访问 `https://...` 时无需 `--cacert` 或 `CURL_CA_BUNDLE`/`SSL_CERT_FILE` 等环境变量，且只覆盖这一个文件，不影响 `/etc/ssl/certs` 下的哈希链接。
+
+要点：
+
+- InitContainer 与业务容器不共享 rootfs，必须在 InitContainer 中把合并结果写到共享 `emptyDir`，再由业务容器挂载；直接在 InitContainer 里改 `/etc/ssl/certs/ca-certificates.crt` 对业务容器无效。
+- InitContainer 先于 agent 启动，此时 `auto_ca` 的 `ca_mirror_file` 尚未生成，因此该方案必须使用固定的 `ca_file` / `ca_key_file`，并把同一 CA 的公钥证书挂给 InitContainer；`auto_ca` 每次启动都会重建 CA，会导致已注入的信任失效。
+- bundle 中的系统 CA 来自 InitContainer 镜像（`alpine:3.20`）；业务镜像若自带额外企业根证书，需一并合入 `cat` 命令。Java/Node.js/Python 等运行时仍按各自的信任库读取，必要时配合 `JAVA_TOOL_OPTIONS` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE`。
+- 该挂载对同一 Pod 内挂载了它的所有业务容器生效；多命名空间大规模部署建议使用第 1 节的 trust-manager Bundle，可自动分发与更新 CA。
 
 ## pinning、mTLS 与失败处理
 
