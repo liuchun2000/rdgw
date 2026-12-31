@@ -206,6 +206,8 @@ containers:
           secretKeyRef:
             name: rdgw-agent-token
             key: token
+      - name: SSL_CERT_FILE
+        value: /ca-bundle/ca-certificates.crt
     volumeMounts:
       - name: agent-config
         mountPath: /etc/rdgw-agent/agent.json
@@ -213,6 +215,9 @@ containers:
         readOnly: true
       - name: agent-ca
         mountPath: /etc/rdgw-agent
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
         readOnly: true
   - name: app
     image: your-registry/your-app:latest
@@ -262,6 +267,7 @@ In the section 2 manifest, the InitContainer uses `alpine:3.20` system CAs plus 
 - InitContainers and application containers do not share a rootfs. The InitContainer must write the merged bundle to a shared `emptyDir` for the application container to mount; editing `/etc/ssl/certs/ca-certificates.crt` inside the InitContainer has no effect on other containers.
 - The InitContainer runs before the agent starts, so `auto_ca`'s `ca_mirror_file` does not exist yet. Use a fixed `ca_file` / `ca_key_file` and mount the matching public certificate into the InitContainer; `auto_ca` regenerates the CA on every agent start, invalidating already-injected trust.
 - System CAs in the bundle come from the InitContainer image (`alpine:3.20`); merge any extra corporate root CAs from the application image into the `cat` command if needed. Java/Node.js/Python runtimes use their own trust stores and may still need `JAVA_TOOL_OPTIONS` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE`.
+- The agent container mounts the same `ca-bundle` volume and points `SSL_CERT_FILE` at `/ca-bundle/ca-certificates.crt`, so Go's TLS verification uses this trust store when the agent re-originates TLS directly to the real target (`direct_without_client_id` or decrypted HTTPS fallback). Add any internal CA required by those direct targets to the `cat` command; for traffic routed through rdgw, configure the server's `-upstream-ca-file` instead.
 - The mount applies to every application container in the Pod that uses it. For large multi-namespace deployments, prefer the trust-manager Bundle in section 1, which distributes and updates the CA automatically.
 
 ## Pinning, mTLS, and failure handling

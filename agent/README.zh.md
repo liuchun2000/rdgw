@@ -206,6 +206,8 @@ containers:
           secretKeyRef:
             name: rdgw-agent-token
             key: token
+      - name: SSL_CERT_FILE
+        value: /ca-bundle/ca-certificates.crt
     volumeMounts:
       - name: agent-config
         mountPath: /etc/rdgw-agent/agent.json
@@ -213,6 +215,9 @@ containers:
         readOnly: true
       - name: agent-ca
         mountPath: /etc/rdgw-agent
+        readOnly: true
+      - name: ca-bundle
+        mountPath: /ca-bundle
         readOnly: true
   - name: app
     image: your-registry/your-app:latest
@@ -264,6 +269,7 @@ volumes:
 - InitContainer 与业务容器不共享 rootfs，必须在 InitContainer 中把合并结果写到共享 `emptyDir`，再由业务容器挂载；直接在 InitContainer 里改 `/etc/ssl/certs/ca-certificates.crt` 对业务容器无效。
 - InitContainer 先于 agent 启动，此时 `auto_ca` 的 `ca_mirror_file` 尚未生成，因此该方案必须使用固定的 `ca_file` / `ca_key_file`，并把同一 CA 的公钥证书挂给 InitContainer；`auto_ca` 每次启动都会重建 CA，会导致已注入的信任失效。
 - bundle 中的系统 CA 来自 InitContainer 镜像（`alpine:3.20`）；业务镜像若自带额外企业根证书，需一并合入 `cat` 命令。Java/Node.js/Python 等运行时仍按各自的信任库读取，必要时配合 `JAVA_TOOL_OPTIONS` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE`。
+- agent 容器同样挂载 `ca-bundle` 卷，并通过 `SSL_CERT_FILE` 指向 `/ca-bundle/ca-certificates.crt`，使 Go 在直连原始目的重新发起 TLS 时（`direct_without_client_id` 或解密后的 HTTPS 回退）按该信任库校验证书；若这些直连目标使用内网私有 CA，需一并合入 `cat` 命令。经 rdgw 转发的流量则应在 server 侧配置 `-upstream-ca-file`。
 - 该挂载对同一 Pod 内挂载了它的所有业务容器生效；多命名空间大规模部署建议使用第 1 节的 trust-manager Bundle，可自动分发与更新 CA。
 
 ## pinning、mTLS 与失败处理
