@@ -240,6 +240,11 @@ func (f *fakeRdgw) handleSOCKS5(conn net.Conn) {
 
 func startTestAgent(t *testing.T, cfg config) (*agent, string) {
 	t.Helper()
+	return startTestAgentWith(t, cfg, nil)
+}
+
+func startTestAgentWith(t *testing.T, cfg config, configure func(*agent)) (*agent, string) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +254,9 @@ func startTestAgent(t *testing.T, cfg config) (*agent, string) {
 	if err != nil {
 		_ = ln.Close()
 		t.Fatal(err)
+	}
+	if configure != nil {
+		configure(a)
 	}
 	go func() {
 		if cfg.Mode == "transparent" {
@@ -1343,15 +1351,12 @@ func TestTransparentInvalidClientHelloDirectFallback(t *testing.T) {
 // TestServeConnHTTPClosesIdleConnection 验证 keep-alive 空闲连接会在
 // agentHTTPIdleTimeout 后关闭，避免长期占用 max_concurrent 槽位。
 func TestServeConnHTTPClosesIdleConnection(t *testing.T) {
-	old := agentHTTPIdleTimeout
-	agentHTTPIdleTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { agentHTTPIdleTimeout = old })
-
 	f := newFakeRdgw(t, nil)
 	a, err := newAgent(baseConfig(f))
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.httpIdleTimeout = 50 * time.Millisecond
 	defer a.close()
 
 	serverConn, clientConn := net.Pipe()
@@ -1366,19 +1371,17 @@ func TestServeConnHTTPClosesIdleConnection(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("idle connection was not closed after agentHTTPIdleTimeout")
+		t.Fatal("idle connection was not closed after httpIdleTimeout")
 	}
 }
 
 // TestConnectMITMHandshakeTimeout 验证显式代理 CONNECT 在 MITM TLS 握手阶段
 // 超时会主动关闭连接，不会无限占用并发槽位。
 func TestConnectMITMHandshakeTimeout(t *testing.T) {
-	old := agentTLSHandshakeTimeout
-	agentTLSHandshakeTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { agentTLSHandshakeTimeout = old })
-
 	f := newFakeRdgw(t, nil)
-	_, listen := startTestAgent(t, baseConfig(f))
+	_, listen := startTestAgentWith(t, baseConfig(f), func(a *agent) {
+		a.tlsHandshakeTimeout = 100 * time.Millisecond
+	})
 
 	conn, err := net.Dial("tcp", listen)
 	if err != nil {

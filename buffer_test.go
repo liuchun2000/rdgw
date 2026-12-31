@@ -2,7 +2,7 @@ package rdgw
 
 import (
 	"context"
-	"io/ioutil"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -72,11 +72,11 @@ func TestExceedBuffer(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		resp2Body, resp2Err = ioutil.ReadAll(resp2.Body)
+		resp2Body, resp2Err = io.ReadAll(resp2.Body)
 	}()
 	go func() {
 		defer wg.Done()
-		respBody, respErr = ioutil.ReadAll(resp.Body)
+		respBody, respErr = io.ReadAll(resp.Body)
 	}()
 	wg.Wait()
 	if resp2Err != nil {

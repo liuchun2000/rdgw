@@ -67,6 +67,14 @@ func TestLoadConfigFileAndOverrides(t *testing.T) {
 		cfg.ServerAddr != "http://127.0.0.1:18223" || cfg.SOCKS5Addr != "127.0.0.1:18224" {
 		t.Fatalf("flag overrides not applied: %+v", cfg)
 	}
+
+	cfg, err = loadConfig([]string{"-config", path, "-max-concurrent", "0"})
+	if err != nil {
+		t.Fatalf("loadConfig with explicit zero max-concurrent: %v", err)
+	}
+	if cfg.MaxConcurrent != 0 {
+		t.Fatalf("explicit -max-concurrent 0 was ignored: got %d", cfg.MaxConcurrent)
+	}
 }
 
 func TestLoadConfigErrors(t *testing.T) {

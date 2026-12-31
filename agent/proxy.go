@@ -89,7 +89,7 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	a.stats.mitmSessions.Add(1)
 	tlsConn := tls.Server(clientSrc, a.ca.tlsConfig(hostOnly))
-	handshakeCtx, cancel := context.WithTimeout(r.Context(), agentTLSHandshakeTimeout)
+	handshakeCtx, cancel := context.WithTimeout(r.Context(), a.tlsHandshakeTimeout)
 	defer cancel()
 	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 		a.logError("connect_mitm_failed", "host", hostOnly, "error", err.Error())
@@ -113,7 +113,7 @@ func (a *agent) serveProxy(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{
 		Handler:           a.proxyHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       agentHTTPIdleTimeout,
+		IdleTimeout:       a.httpIdleTimeout,
 	}
 	go func() {
 		<-ctx.Done()

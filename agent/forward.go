@@ -23,11 +23,10 @@ const (
 	proxyTokenHeader = "X-Proxy-Token"
 )
 
-// 空闲与 TLS 握手超时上限，避免慢连接或空闲 keep-alive 长期占用 max_concurrent 槽位。
-// 声明为变量以便测试缩短等待时间。
-var (
-	agentHTTPIdleTimeout     = 60 * time.Second
-	agentTLSHandshakeTimeout = 15 * time.Second
+// 空闲与 TLS 握手超时默认值，避免慢连接或空闲 keep-alive 长期占用 max_concurrent 槽位。
+const (
+	defaultHTTPIdleTimeout     = 60 * time.Second
+	defaultTLSHandshakeTimeout = 15 * time.Second
 )
 
 // agent 持有到 rdgw server 的复用连接池、MITM CA 与并发闸门。
@@ -39,6 +38,9 @@ type agent struct {
 	sem             chan struct{}
 	dialTimeout     time.Duration
 	directTLSConfig *tls.Config // 直连兜底校验真实目标证书的可选配置，为空使用系统根证书
+
+	httpIdleTimeout     time.Duration
+	tlsHandshakeTimeout time.Duration
 
 	logger    *slog.Logger
 	stats     *agentStats
@@ -83,6 +85,7 @@ func newAgent(cfg config) (*agent, error) {
 	transport.DialContext = (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext
 	a := &agent{
 		cfg: cfg, serverHost: u.Host, ca: ca, transport: transport, sem: sem, dialTimeout: dialTimeout,
+		httpIdleTimeout: defaultHTTPIdleTimeout, tlsHandshakeTimeout: defaultTLSHandshakeTimeout,
 		logger: slog.Default(), stats: &agentStats{}, statsStop: make(chan struct{}),
 	}
 	go a.reportStatsLoop()
@@ -370,8 +373,8 @@ func relayHTTPUpgrade(w http.ResponseWriter, resp *http.Response) error {
 func (a *agent) serveConnHTTP(conn net.Conn, br *bufio.Reader, defaultScheme, defaultHost string) {
 	for {
 		// 等待下一个请求头期间设置空闲超时，读完请求头后清除，避免影响长连接请求体/流式传输。
-		if agentHTTPIdleTimeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(agentHTTPIdleTimeout))
+		if a.httpIdleTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(a.httpIdleTimeout))
 		}
 		req, err := http.ReadRequest(br)
 		if err != nil {
