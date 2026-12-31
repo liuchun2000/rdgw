@@ -245,19 +245,22 @@ func startTestAgent(t *testing.T, cfg config) (*agent, string) {
 		t.Fatal(err)
 	}
 	cfg.Listen = ln.Addr().String()
-	_ = ln.Close()
 	a, err := newAgent(cfg)
 	if err != nil {
+		_ = ln.Close()
 		t.Fatal(err)
 	}
 	go func() {
 		if cfg.Mode == "transparent" {
-			_ = a.runTransparent(context.Background())
+			_ = a.serveTransparent(context.Background(), ln)
 		} else {
-			_ = a.runProxy(context.Background())
+			_ = a.serveProxy(context.Background(), ln)
 		}
 	}()
-	t.Cleanup(a.close)
+	t.Cleanup(func() {
+		_ = ln.Close()
+		a.close()
+	})
 	return a, cfg.Listen
 }
 
@@ -651,6 +654,38 @@ func TestConfigRulesAndHelpers(t *testing.T) {
 	}
 }
 
+func TestMatchHostPatternIPv6AndPorts(t *testing.T) {
+	cases := []struct {
+		pattern string
+		host    string
+		want    bool
+	}{
+		{"[::1]:443", "[::1]:443", true},
+		{"[::1]:443", "[::1]", true},
+		{"[::1]:443", "::1", true},
+		{"[::1]:443", "[::2]:443", false},
+		{"::1", "[::1]:8443", true},
+		{"2001:db8::/32", "[2001:db8::1]:443", true},
+		{"2001:db8::/32", "2001:db8::1", true},
+		{"2001:db8::/32", "[2001:db9::1]:443", false},
+		{"*.example.com:443", "a.example.com:443", true},
+		{"*.example.com:443", "a.example.com", true},
+		{"*.example.com:443", "example.com", true},
+		{"*.example.com:443", "a.other.com:443", false},
+		{"api.internal:8080", "api.internal:8080", true},
+		{"api.internal:8080", "api.internal:9090", true},
+		{"10.0.0.0/8", "10.1.2.3:8080", true},
+	}
+	for _, tc := range cases {
+		if got := matchHostPattern(tc.pattern, tc.host); got != tc.want {
+			t.Errorf("matchHostPattern(%q, %q) = %v, want %v", tc.pattern, tc.host, got, tc.want)
+		}
+	}
+	if _, _, ok := parseHostPattern("*.example.com:443:extra"); ok {
+		t.Fatal("invalid suffix pattern must be rejected")
+	}
+}
+
 func TestTrustClientIDHeaderAndValidation(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Mode = "transparent"
@@ -677,6 +712,9 @@ func TestTrustClientIDHeaderAndValidation(t *testing.T) {
 	if _, ok := a.resolveRequestClientID(http.Header{clientIDHeader: []string{"bad/id"}}, "any.internal", "/"); ok {
 		t.Fatal("invalid client ID header must be rejected")
 	}
+	if _, ok := a.resolveRequestClientID(http.Header{clientIDHeader: []string{" foo "}}, "any.internal", "/"); ok {
+		t.Fatal("client ID header with whitespace must be rejected")
+	}
 	if _, ok := a.resolveRequestClientID(http.Header{}, "any.internal", "/"); ok {
 		t.Fatal("missing client ID must not fall back to header placeholder")
 	}
@@ -697,6 +735,26 @@ func TestTrustClientIDHeaderAndValidation(t *testing.T) {
 	cfg.DirectWithoutClientID = true
 	if err := cfg.validate(); err == nil {
 		t.Fatal("proxy mode must require static client ID for CONNECT")
+	}
+}
+
+func TestProxyTokenLengthLimit(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.ServerAddr = "http://127.0.0.1:8124"
+	cfg.SOCKS5Addr = "127.0.0.1:2222"
+	cfg.DefaultClientID = "region-a"
+	cfg.AutoCA = true
+
+	cfg.ProxyToken = strings.Repeat("t", maxSOCKS5CredentialLen)
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("%d-byte token should be accepted: %v", maxSOCKS5CredentialLen, err)
+	}
+	cfg.ProxyToken = strings.Repeat("t", maxSOCKS5CredentialLen+1)
+	if err := cfg.validate(); err == nil {
+		t.Fatalf("token longer than %d bytes must be rejected", maxSOCKS5CredentialLen)
+	}
+	if _, err := dialSOCKS5(context.Background(), cfg.SOCKS5Addr, "region-a", cfg.ProxyToken, "example.com:443"); err == nil {
+		t.Fatal("dialSOCKS5 must reject oversized password")
 	}
 }
 
@@ -829,5 +887,358 @@ func TestTransparentDirectFallback(t *testing.T) {
 	_ = tlsConn.Close()
 	if !strings.Contains(string(raw), "tls-upstream:/t") || f.requestCount() != count {
 		t.Fatalf("https direct fallback failed: %q", raw)
+	}
+}
+
+// echoSOCKS5 在测试内提供最小 SOCKS5 服务端，握手完成后交由 onEstablished 处理业务字节；
+// onEstablished 为 nil 时默认回显。
+func echoSOCKS5(t *testing.T, onEstablished func(net.Conn)) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				head := make([]byte, 3)
+				if _, err := io.ReadFull(c, head); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x02})
+				auth := make([]byte, 2)
+				if _, err := io.ReadFull(c, auth); err != nil {
+					return
+				}
+				user := make([]byte, auth[1])
+				if _, err := io.ReadFull(c, user); err != nil {
+					return
+				}
+				passLen := make([]byte, 1)
+				if _, err := io.ReadFull(c, passLen); err != nil {
+					return
+				}
+				pass := make([]byte, passLen[0])
+				if _, err := io.ReadFull(c, pass); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x01, 0x00})
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				domainLen := make([]byte, 1)
+				if _, err := io.ReadFull(c, domainLen); err != nil {
+					return
+				}
+				domain := make([]byte, domainLen[0])
+				if _, err := io.ReadFull(c, domain); err != nil {
+					return
+				}
+				port := make([]byte, 2)
+				if _, err := io.ReadFull(c, port); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				_ = c.SetDeadline(time.Time{})
+				if onEstablished != nil {
+					onEstablished(c)
+					return
+				}
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+	return ln
+}
+
+func TestTransparentBypassTLSForwardsClientHelloOnce(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("pinned-transparent-ok"))
+	}))
+	defer upstream.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(upstream.Certificate())
+
+	f := newFakeRdgw(t, nil)
+	cfg := baseConfig(f)
+	cfg.Mode = "transparent"
+	cfg.BypassHosts = []string{"127.0.0.1"}
+	origDst := strings.TrimPrefix(upstream.URL, "https://")
+	savedLookup := lookupOriginalDst
+	lookupOriginalDst = func(net.Conn) (string, bool) { return origDst, true }
+	t.Cleanup(func() { lookupOriginalDst = savedLookup })
+	_, listen := startTestAgent(t, cfg)
+
+	conn, err := tls.Dial("tcp", listen, &tls.Config{ServerName: "127.0.0.1", RootCAs: roots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = fmt.Fprintf(conn, "GET /pin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+	raw, _ := io.ReadAll(conn)
+	if !strings.Contains(string(raw), "pinned-transparent-ok") {
+		t.Fatalf("transparent bypass TLS failed: %q", raw)
+	}
+	want := "region-a|" + testToken + "|" + origDst
+	if f.lastSOCKS() != want {
+		t.Fatalf("SOCKS5 target/auth mismatch: got %q want %q", f.lastSOCKS(), want)
+	}
+}
+
+func TestConnectBypassPreservesBufferedEarlyData(t *testing.T) {
+	socksLn := echoSOCKS5(t, nil)
+	f := newFakeRdgw(t, nil)
+	cfg := baseConfig(f)
+	cfg.SOCKS5Addr = socksLn.Addr().String()
+	cfg.BypassHosts = []string{"pinned.internal"}
+	_, listen := startTestAgent(t, cfg)
+
+	conn, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	early := "EARLY-CONNECT-PAYLOAD"
+	// 将 CONNECT 头与早期数据合并写入，使 net/http 的读缓冲在 Hijack 前预读到后续字节。
+	_, _ = conn.Write([]byte("CONNECT pinned.internal:443 HTTP/1.1\r\nHost: pinned.internal:443\r\n\r\n" + early))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", resp.StatusCode)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len(early))
+	if _, err := io.ReadFull(br, got); err != nil || string(got) != early {
+		t.Fatalf("early CONNECT data = %q, err = %v, want %q", got, err, early)
+	}
+}
+
+func TestExplicitProxyWebSocketUpgradePreservesEarlyData(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj := w.(http.Hijacker)
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_ = buf.Flush()
+		_, _ = io.Copy(conn, conn)
+	}))
+	defer upstream.Close()
+	f := newFakeRdgw(t, nil)
+	_, listen := startTestAgent(t, baseConfig(f))
+
+	conn, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	early := "EARLY-WS-FRAME"
+	upstreamHost := strings.TrimPrefix(upstream.URL, "http://")
+	// 升级请求与首个 WebSocket 帧合并写入，验证 Hijack 读缓冲不丢数据。
+	_, _ = fmt.Fprintf(conn, "GET %s/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n%s",
+		upstream.URL, upstreamHost, early)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101, got %d", resp.StatusCode)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len(early))
+	if _, err := io.ReadFull(br, got); err != nil || string(got) != early {
+		t.Fatalf("early WebSocket frame = %q, err = %v, want %q", got, err, early)
+	}
+}
+
+func TestConnectBypassPreservesHalfClose(t *testing.T) {
+	secondCh := make(chan string, 1)
+	socksLn := echoSOCKS5(t, func(c net.Conn) {
+		first := make([]byte, 5)
+		if _, err := io.ReadFull(c, first); err == nil {
+			_, _ = c.Write(first)
+		}
+		if tcp, ok := c.(*net.TCPConn); ok {
+			_ = tcp.CloseWrite()
+		}
+		second := make([]byte, 6)
+		if _, err := io.ReadFull(c, second); err == nil {
+			secondCh <- string(second)
+		}
+	})
+	f := newFakeRdgw(t, nil)
+	cfg := baseConfig(f)
+	cfg.SOCKS5Addr = socksLn.Addr().String()
+	cfg.BypassHosts = []string{"pinned.internal"}
+	_, listen := startTestAgent(t, cfg)
+
+	conn, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("CONNECT pinned.internal:443 HTTP/1.1\r\nHost: pinned.internal:443\r\n\r\nFIRST"))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d", resp.StatusCode)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(br, got); err != nil || string(got) != "FIRST" {
+		t.Fatalf("first payload = %q, err = %v, want FIRST", got, err)
+	}
+	if _, err := io.ReadAll(br); err != nil {
+		t.Fatalf("read EOF after upstream half-close: %v", err)
+	}
+	if _, err := conn.Write([]byte("SECOND")); err != nil {
+		t.Fatalf("write after upstream half-close: %v", err)
+	}
+	select {
+	case s := <-secondCh:
+		if s != "SECOND" {
+			t.Fatalf("upstream got %q, want SECOND", s)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive data after half-close")
+	}
+}
+
+func tlsHandshakeRecord(body []byte) []byte {
+	rec := []byte{0x16, 0x03, 0x01, byte(len(body) >> 8), byte(len(body))}
+	return append(rec, body...)
+}
+
+// fragmentClientHelloConn 将当前 TLS 客户端自己发出的首个 ClientHello 拆成多个 TLS record，
+// 保持握手消息内容不变，用于模拟分片 ClientHello。
+type fragmentClientHelloConn struct {
+	net.Conn
+	first bool
+}
+
+func (c *fragmentClientHelloConn) Write(p []byte) (int, error) {
+	if !c.first {
+		return c.Conn.Write(p)
+	}
+	c.first = false
+	body := p[5:]
+	splits := []int{3, 17, len(body)}
+	var fragmented []byte
+	prev := 0
+	for _, at := range splits {
+		fragmented = append(fragmented, tlsHandshakeRecord(body[prev:at])...)
+		prev = at
+	}
+	if _, err := c.Conn.Write(fragmented); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func TestTransparentFragmentedClientHelloMITM(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fragmented:" + r.URL.Path))
+	}))
+	defer upstream.Close()
+	f := newFakeRdgw(t, map[string]string{"frag.internal": strings.TrimPrefix(upstream.URL, "https://")})
+	cfg := baseConfig(f)
+	cfg.Mode = "transparent"
+	savedLookup := lookupOriginalDst
+	lookupOriginalDst = func(net.Conn) (string, bool) { return strings.TrimPrefix(upstream.URL, "https://"), true }
+	t.Cleanup(func() { lookupOriginalDst = savedLookup })
+	a, listen := startTestAgent(t, cfg)
+
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(a.ca.certPEM)
+
+	raw, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	tlsConn := tls.Client(&fragmentClientHelloConn{Conn: raw, first: true},
+		&tls.Config{ServerName: "frag.internal", RootCAs: roots})
+	defer tlsConn.Close()
+	_ = tlsConn.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = fmt.Fprint(tlsConn, "GET /f HTTP/1.1\r\nHost: frag.internal\r\nConnection: close\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), nil)
+	if err != nil {
+		t.Fatalf("fragmented ClientHello handshake/request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	payload, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(payload), "fragmented:/f") {
+		t.Fatalf("fragmented ClientHello response = %q", payload)
+	}
+	if f.lastHeaders().Get(hostHeader) != "frag.internal" {
+		t.Fatalf("unexpected routing host: %v", f.lastHeaders())
+	}
+}
+
+func TestTransparentInvalidClientHelloDirectFallback(t *testing.T) {
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawLn.Close()
+	go func() {
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+
+	f := newFakeRdgw(t, nil)
+	cfg := baseConfig(f)
+	cfg.Mode = "transparent"
+	cfg.DefaultClientID = ""
+	cfg.TrustClientIDHeader = true
+	cfg.DirectWithoutClientID = true
+	savedLookup := lookupOriginalDst
+	lookupOriginalDst = func(net.Conn) (string, bool) { return rawLn.Addr().String(), true }
+	t.Cleanup(func() { lookupOriginalDst = savedLookup })
+	_, listen := startTestAgent(t, cfg)
+
+	// 首条握手消息不是 ClientHello，且后面跟着额外字节，直连兜底必须原样回放全部字节。
+	bad := append(tlsHandshakeRecord([]byte{0x02, 0x00, 0x00, 0x00}), "TRAILING"...)
+	conn, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write(bad); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.(*net.TCPConn).CloseWrite()
+	got, err := io.ReadAll(conn)
+	if err != nil || !bytes.Equal(got, bad) {
+		t.Fatalf("direct fallback echoed %q (err=%v), want %q", got, err, bad)
+	}
+	if f.requestCount() != 0 {
+		t.Fatal("invalid ClientHello must not reach rdgw")
 	}
 }

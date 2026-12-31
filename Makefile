@@ -15,5 +15,6 @@ agent:
 
 test:
 	go test -cover ./... -race
+	cd agent && go test -cover ./... -race
 
 .PHONY: all client dummy server agent test

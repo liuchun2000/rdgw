@@ -21,6 +21,14 @@ func (p *prefixConn) Read(b []byte) (int, error) {
 	return p.r.Read(b)
 }
 
+// CloseWrite 保留底层连接的半关闭语义；不支持时关闭整条连接。
+func (p *prefixConn) CloseWrite() error {
+	if cw, ok := p.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return p.Conn.Close()
+}
+
 // lookupOriginalDst 可在测试中替换；生产环境通过 SO_ORIG_DST 取 REDIRECT 前的原始目的。
 var lookupOriginalDst = originalDst
 
@@ -31,6 +39,10 @@ func (a *agent) runTransparent(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen transparent: %w", err)
 	}
+	return a.serveTransparent(ctx, ln)
+}
+
+func (a *agent) serveTransparent(ctx context.Context, ln net.Listener) error {
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -82,12 +94,15 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 		req, err := http.ReadRequest(tbr)
 		if err != nil {
 			replay := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(seen.Bytes()), pc)}
-			_ = a.dialDirectRaw(ctx, origDst, conn, replay, nil)
+			a.directFallback(ctx, "invalid_http", origDst, conn, replay, nil)
 			return
 		}
 		origHost := req.Host
 		if _, ok := a.resolveRequestClientID(req.Header, hostWithoutPort(origHost), req.URL.Path); !ok {
-			_ = a.dialDirectHTTP(ctx, origDst, pc, tbr, req, nil)
+			a.stats.directFallback.Add(1)
+			if !a.dialDirectHTTP(ctx, origDst, pc, tbr, req, nil) {
+				a.logError("transparent_direct_failed", "reason", "no_client_id", "orig_dst", origDst)
+			}
 			return
 		}
 		if a.forwardOneHTTPRequest(pc, req, "http", origHost) {
@@ -99,6 +114,12 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 
 	sni, consumed, err := readClientHello(br)
 	if err != nil {
+		// 分片或格式异常的 ClientHello 无法提取 SNI；开启直连兜底时按原始目的原样透传已读字节。
+		if a.cfg.DirectWithoutClientID {
+			a.directFallback(ctx, "invalid_client_hello", origDst, conn, br, consumed)
+		} else {
+			a.logError("transparent_client_hello_failed", "orig_dst", origDst, "error", err.Error())
+		}
 		return
 	}
 	fallback := origDst
@@ -115,7 +136,9 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 	clientID, ok := a.cfg.resolveClientID(hostOnly, "/")
 	if !ok {
 		if a.cfg.DirectWithoutClientID {
-			_ = a.dialDirectRaw(ctx, origDst, conn, br, consumed)
+			a.directFallback(ctx, "no_client_id", origDst, conn, br, consumed)
+		} else {
+			a.logError("transparent_no_client_id", "host", hostOnly, "orig_dst", origDst)
 		}
 		return
 	}
@@ -123,31 +146,38 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 	if a.cfg.shouldBypassMITM(hostOnly) {
 		// bypass 分支看不到应用头；没有静态 client ID 时直接连原始目的而非用占位 ID 认证 SOCKS5。
 		if clientID == clientIDFromHeader && a.cfg.DirectWithoutClientID {
-			_ = a.dialDirectRaw(ctx, origDst, conn, br, consumed)
+			a.directFallback(ctx, "no_static_client_id", origDst, conn, br, consumed)
 			return
 		}
 		if fallback == "" {
 			return
 		}
+		a.stats.socks5Dials.Add(1)
 		upstream, err := dialSOCKS5(ctx, a.cfg.SOCKS5Addr, clientID, a.cfg.ProxyToken, fallback)
 		if err != nil {
+			a.logError("transparent_socks5_failed", "host", hostOnly, "client_id", clientID, "error", err.Error())
 			return
 		}
 		defer upstream.Close()
+		a.logEvent("transparent_socks5", "host", hostOnly, "client_id", clientID)
 		if _, err := upstream.Write(consumed); err != nil {
 			return
 		}
-		pc := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(consumed), br)}
+		// consumed 已先行写入上游，后续中继只读取 br 中尚未消费的字节，避免重复发送 ClientHello。
+		pc := &prefixConn{Conn: conn, r: br}
 		relayConnections(pc, upstream)
 		return
 	}
 
 	pc := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(consumed), br)}
+	a.stats.mitmSessions.Add(1)
 	tlsConn := tls.Server(pc, a.ca.tlsConfig(hostOnly))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		a.logError("transparent_mitm_failed", "host", hostOnly, "error", err.Error())
 		return
 	}
 	defer tlsConn.Close()
+	a.logEvent("transparent_mitm", "host", hostOnly, "sni", tlsConn.ConnectionState().ServerName)
 	tbr := bufio.NewReader(tlsConn)
 	if a.cfg.DirectWithoutClientID {
 		// 解密后按首个请求头决定走 rdgw 还是重新发起 TLS 直连原始目的。
@@ -167,7 +197,10 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 					upstreamTLS.ServerName = hostOnly
 				}
 			}
-			_ = a.dialDirectHTTP(ctx, origDst, tlsConn, tbr, req, upstreamTLS)
+			a.stats.directFallback.Add(1)
+			if !a.dialDirectHTTP(ctx, origDst, tlsConn, tbr, req, upstreamTLS) {
+				a.logError("transparent_direct_failed", "reason", "no_client_id", "orig_dst", origDst)
+			}
 			return
 		}
 		if a.forwardOneHTTPRequest(tlsConn, req, "https", origHost) {
@@ -177,6 +210,16 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	a.serveConnHTTP(tlsConn, tbr, "https", fallback)
+}
+
+// directFallback 记录一次透明直连兜底的结果，reason 标明触发直连的判定分支。
+func (a *agent) directFallback(ctx context.Context, reason, origDst string, conn net.Conn, src io.Reader, prefix []byte) {
+	a.stats.directFallback.Add(1)
+	if a.dialDirectRaw(ctx, origDst, conn, src, prefix) {
+		a.logEvent("transparent_direct", "reason", reason, "orig_dst", origDst)
+		return
+	}
+	a.logError("transparent_direct_failed", "reason", reason, "orig_dst", origDst)
 }
 
 // dialDirectTCP 按 SO_ORIG_DST 得到的原始目的建立直连，复用 agent UID 的 iptables 排除规则避免回环。

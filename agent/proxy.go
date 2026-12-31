@@ -45,9 +45,11 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 	hostOnly := hostWithoutPort(target)
 	clientID, ok := a.cfg.resolveClientID(hostOnly, "/")
 	if !ok {
+		a.logError("connect_no_client_id", "host", hostOnly, "status", http.StatusBadGateway)
 		http.Error(w, "no rdgw client ID for "+hostOnly, http.StatusBadGateway)
 		return
 	}
+	a.stats.connectTunnels.Add(1)
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
@@ -61,30 +63,38 @@ func (a *agent) handleConnect(w http.ResponseWriter, r *http.Request) {
 	_ = buf.Flush()
 
 	_, port, _ := net.SplitHostPort(target)
+	// clientConn 的读侧使用 buf.Reader，保留 Hijack 前已预读的客户端数据。
+	clientSrc := &prefixConn{Conn: clientConn, r: buf.Reader}
 	// bypass（例如客户端启用了证书锁定或 CONNECT 明文 80 端口）：不解密，
 	// 直接把 CONNECT 后的字节流接到 SOCKS5。
 	if port == "80" || a.cfg.shouldBypassMITM(hostOnly) {
+		a.stats.socks5Dials.Add(1)
 		upstream, err := dialSOCKS5(r.Context(), a.cfg.SOCKS5Addr, clientID, a.cfg.ProxyToken, target)
 		if err != nil {
+			a.logError("connect_socks5_failed", "host", hostOnly, "client_id", clientID, "error", err.Error())
 			_, _ = clientConn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
 			return
 		}
 		defer upstream.Close()
+		a.logEvent("connect_socks5", "host", hostOnly, "client_id", clientID)
 		if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 			return
 		}
-		relayConnections(clientConn, upstream)
+		relayConnections(clientSrc, upstream)
 		return
 	}
 
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		return
 	}
-	tlsConn := tls.Server(clientConn, a.ca.tlsConfig(hostOnly))
+	a.stats.mitmSessions.Add(1)
+	tlsConn := tls.Server(clientSrc, a.ca.tlsConfig(hostOnly))
 	if err := tlsConn.HandshakeContext(r.Context()); err != nil {
+		a.logError("connect_mitm_failed", "host", hostOnly, "error", err.Error())
 		return
 	}
 	defer tlsConn.Close()
+	a.logEvent("connect_mitm", "host", hostOnly, "sni", tlsConn.ConnectionState().ServerName)
 	a.serveConnHTTP(tlsConn, bufio.NewReader(tlsConn), "https", target)
 }
 
@@ -94,6 +104,10 @@ func (a *agent) runProxy(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen proxy: %w", err)
 	}
+	return a.serveProxy(ctx, ln)
+}
+
+func (a *agent) serveProxy(ctx context.Context, ln net.Listener) error {
 	srv := &http.Server{Handler: a.proxyHandler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

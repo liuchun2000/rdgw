@@ -15,7 +15,7 @@ import (
 // rdgw 约定：SOCKS5 用户名承载 client ID，密码承载调用方 token，
 // 因此与 HTTP 三头路由使用同一套区域映射和鉴权凭据。
 func dialSOCKS5(ctx context.Context, socksAddr, clientID, token, target string) (net.Conn, error) {
-	if len(clientID) > 128 || len(token) > 255 {
+	if len(clientID) > maxSOCKS5CredentialLen || len(token) > maxSOCKS5CredentialLen {
 		return nil, errors.New("SOCKS5 username or password too long")
 	}
 	host, portStr, err := net.SplitHostPort(target)

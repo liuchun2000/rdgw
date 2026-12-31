@@ -83,7 +83,7 @@ Example configuration file (command-line flags override fields with the same nam
 | `mode` | `proxy` (explicit proxy via `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`) or `transparent` (transparent interception) |
 | `server_addr` | rdgw server plaintext HTTP proxy entry point (`-proxy-listen`) |
 | `socks5_addr` | rdgw server SOCKS5 address (`-socks5-listen`), used for bypass and plaintext CONNECT tunnels |
-| `proxy_token` | Caller token; in Kubernetes prefer injecting via `RDGW_PROXY_TOKEN` or `-proxy-token` |
+| `proxy_token` | Caller token (1–128 bytes, matching the SOCKS5 password limit); in Kubernetes prefer injecting via `RDGW_PROXY_TOKEN` or `-proxy-token` |
 | `default_client_id` / `client_id_rules` | Optional static fallback client ID (ordered host/path mapping) used before decryption (TLS/CONNECT), for `bypass_hosts`/SOCKS5, and when an application omits the header; omit entirely in the recommended header-driven setup |
 | `trust_client_id_header` | When `true`, a single valid `Rdgw-Client-Id` header from the application request takes precedence over static rules; duplicate or invalid values are rejected, not silently replaced |
 | `direct_without_client_id` | Transparent mode only: connect directly to the original destination (`SO_ORIG_DST`) when no valid client ID is present or the stream is non-HTTP, instead of returning 502/closing |
@@ -276,12 +276,35 @@ In the section 2 manifest, the InitContainer uses `alpine:3.20` system CAs plus 
 - **mTLS / generic TCP / SSH**: add the targets to `bypass_hosts`; they use SOCKS5 passthrough when a static client ID is configured, otherwise a direct TCP connection.
 - **Rollout advice**: start with full bypass, then move domains with no TLS failure logs to MITM + header-based routing one by one to benefit from `http.Transport` connection pooling.
 
+## MITM leaf certificate cache and eviction
+
+During the TLS handshake the agent dynamically issues a leaf certificate for the SNI (or the original destination host in transparent mode when SNI is absent), valid for 365 days. Certificates are cached only in the agent process memory using a bounded LRU + idle TTL policy:
+
+| Parameter | Default | Effect |
+| --- | --- | --- |
+| Capacity | 4096 entries | Evicts the least recently used entry when full, keeping memory bounded |
+| Idle TTL | 24 hours | Only removes cold entries unused for over 24 hours; actively used hosts are not reissued due to TTL |
+| Absolute age | 300 days | Forces reissue before the 365-day leaf validity expires, even for continuously active hosts |
+
+Implications for users:
+
+- Stable hosts keep the same cached certificate. A new certificate (and therefore a new leaf fingerprint) is issued on a cache miss, when a cold entry is revisited after eviction, or when the 300-day absolute age is reached.
+- Do not pin the leaf certificate fingerprint long term; pin the agent CA's SPKI hash instead, or add the domain to `bypass_hosts` to preserve the end-to-end certificate.
+- Random or forged SNIs cannot grow memory without bound, but the first handshake still costs one ECDSA key generation and signature. Cold entries are removed after 24 hours of inactivity, and LRU eviction caps the cache at 4096 entries.
+- The cache is not shared across Pods or agent restarts: a restart clears it and reissues certificates on demand (the CA chain stays the same), and replicas maintain independent caches.
+
+These thresholds are built-in defaults in this version and are not exposed as configuration flags.
+
 ## Concurrency and performance
 
-- MITM leaf certificates are cached by host so keys are not regenerated on every handshake; under high concurrency, raise the server's `-http-proxy-limit` (default 256) and `-socks5-limit` (default 32, `0` for unlimited).
+- See the previous section for the MITM leaf certificate cache and eviction policy; under high concurrency, raise the server's `-http-proxy-limit` (default 256) and `-socks5-limit` (default 32, `0` for unlimited).
 - SOCKS5 does not reuse connections: each connection keeps two relay goroutines and long-lived connections continuously occupy a `-socks5-limit` slot. Size this limit by concurrent online connections rather than QPS.
 - A single rdgw client reuses one WS tunnel to a given server instance, and all virtual connections share that TCP connection. For high concurrency, deploy multiple server instances per region with their respective clients, and distribute traffic across `server_addr` values on the agent side (the current config file holds a single server address, so multi-instance distribution must be done at the deployment layer with separate Pods/config shards).
 - SSE relies on chunked response flushing; if SSE heartbeats are infrequent, raise the server's `-http-idle-timeout` (default 60s) or set it to `0`. WS `101 Switching Protocols` is exempt from the response body idle timeout.
+
+## Observability
+
+The agent writes structured JSON logs to stderr: every proxied HTTP request emits `http_proxy` / `http_proxy_failed` (with `mode`, `method`, `host`, `scheme`, `status`, `duration_ms`), and tunnel/direct paths emit `connect_socks5`, `connect_mitm`, `transparent_socks5`, `transparent_mitm`, `transparent_direct`, and related events. Every 60 seconds it emits an `agent stats` snapshot (`http_requests`, `http_failures`, `connect_tunnels`, `socks5_dials`, `mitm_sessions`, `direct_fallback`). Logs never include `X-Proxy-Token`, `Authorization`, `Cookie`, or request paths/query strings.
 
 ## Security considerations
 
