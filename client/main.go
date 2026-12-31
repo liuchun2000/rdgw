@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -32,28 +33,16 @@ func main() {
 	if tokenFile == "" {
 		logrus.Fatal("-token-file is required")
 	}
-	var token string
-	if tokenFile != "" {
-		data, err := os.ReadFile(tokenFile)
-		if err != nil {
-			logrus.Fatalf("read token file: %v", err)
-		}
-		token = strings.TrimRight(string(data), "\r\n")
-		if token == "" {
-			logrus.Fatal("client token file is empty")
-		}
+	token, err := loadToken(tokenFile)
+	if err != nil {
+		logrus.Fatal(err)
 	}
 
 	if debug {
 		logrus.SetLevel(logrus.DebugLevel)
 	}
 
-	headers := http.Header{
-		"X-Tunnel-ID": []string{id},
-	}
-	if token != "" {
-		headers.Set("X-Tunnel-Token", token)
-	}
+	headers := tunnelHeaders(id, token)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -62,6 +51,30 @@ func main() {
 	}); err != nil {
 		logrus.WithError(err).Error("client stopped")
 	}
+}
+
+// loadToken 读取 token 文件并去掉行尾换行符。
+func loadToken(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read token file: %w", err)
+	}
+	token := strings.TrimRight(string(data), "\r\n")
+	if token == "" {
+		return "", errors.New("client token file is empty")
+	}
+	return token, nil
+}
+
+// tunnelHeaders 构造隧道连接使用的客户端标识与鉴权头。
+func tunnelHeaders(id, token string) http.Header {
+	headers := http.Header{
+		"X-Tunnel-ID": []string{id},
+	}
+	if token != "" {
+		headers.Set("X-Tunnel-Token", token)
+	}
+	return headers
 }
 
 func runWithReconnect(ctx context.Context, initialBackoff, maxBackoff time.Duration, connect func(context.Context) error) error {
