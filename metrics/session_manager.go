@@ -210,7 +210,7 @@ func IncSMTotalAddConnectionsForWS(clientKey, proto, addr string) {
 			prometheus.Labels{
 				"clientkey": clientKey,
 				"proto":     proto,
-				"addr":      addr,
+				"addr":      connectionAddrLabel(clientKey, proto, addr),
 			}).Inc()
 	}
 }
@@ -221,7 +221,7 @@ func IncSMTotalRemoveConnectionsForWS(clientKey, proto, addr string) {
 			prometheus.Labels{
 				"clientkey": clientKey,
 				"proto":     proto,
-				"addr":      addr,
+				"addr":      connectionAddrLabel(clientKey, proto, addr),
 			}).Inc()
 	}
 }

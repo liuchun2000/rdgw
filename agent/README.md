@@ -301,6 +301,7 @@ These thresholds are built-in defaults in this version and are not exposed as co
 - SOCKS5 does not reuse connections: each connection keeps two relay goroutines and long-lived connections continuously occupy a `-socks5-limit` slot. Size this limit by concurrent online connections rather than QPS.
 - A single rdgw client reuses one WS tunnel to a given server instance, and all virtual connections share that TCP connection. For high concurrency, deploy multiple server instances per region with their respective clients, and distribute traffic across `server_addr` values on the agent side (the current config file holds a single server address, so multi-instance distribution must be done at the deployment layer with separate Pods/config shards).
 - SSE relies on chunked response flushing; if SSE heartbeats are infrequent, raise the server's `-http-idle-timeout` (default 60s) or set it to `0`. WS `101 Switching Protocols` is exempt from the response body idle timeout.
+- Connections that stay idle between HTTP requests (transparent/MITM keep-alive) are closed after 60s, and MITM TLS handshakes time out after 15s; these defaults prevent stalled connections from occupying `max_concurrent` slots indefinitely and are built-in (not configurable flags in this version).
 
 ## Observability
 

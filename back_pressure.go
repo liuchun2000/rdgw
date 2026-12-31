@@ -125,6 +125,12 @@ func (b *backPressure) Resume() error {
 	return nil
 }
 
+// Wait 在连接暂停期间阻塞，直到 Resume/Close 唤醒。cancel 是本次 Write 的
+// deadline context 取消函数：暂停等待期间保留 deadline 监视，使长期暂停的连接
+// 仍能按写超时关闭；被唤醒后调用 cancel 停止该监视 goroutine，后续实际写超时
+// 仍由 writeMessage 携带的 writeDeadline 保证。
+// 注意 cancel 在 cond.Wait 之后调用（继承上游实现），不要提前取消，
+// 否则暂停中的写将不再受 deadline 约束。
 func (b *backPressure) Wait(cancel context.CancelFunc) {
 	b.cond.L.Lock()
 	defer b.cond.L.Unlock()

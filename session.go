@@ -188,6 +188,17 @@ func (s *Session) getSessionKeys(clientKey string) map[int]bool {
 	return copyKeys
 }
 
+// remoteClientKeysSnapshot 返回该会话通过 AddClient 学到的远端 client key 副本。
+func (s *Session) remoteClientKeysSnapshot() []string {
+	s.RLock()
+	defer s.RUnlock()
+	keys := make([]string, 0, len(s.remoteClientKeys))
+	for clientKey := range s.remoteClientKeys {
+		keys = append(keys, clientKey)
+	}
+	return keys
+}
+
 func (s *Session) hasSessionKey(clientKey string) bool {
 	s.RLock()
 	defer s.RUnlock()
@@ -355,13 +366,19 @@ func (s *Session) writeMessage(deadline time.Time, message *message) (int, error
 func (s *Session) Close() {
 	s.stopPings()
 
+	// 先在锁内快照并清空连接表，再在锁外逐个发送错误并关闭；
+	// tunnelClose 会写 WebSocket（每条最多 SendErrorTimeout），持锁执行会阻塞同会话其他操作。
 	s.Lock()
-	defer s.Unlock()
+	conns := make([]*connection, 0, len(s.conns))
 	for _, connection := range s.conns {
+		conns = append(conns, connection)
+	}
+	s.conns = map[int64]*connection{}
+	s.Unlock()
+
+	for _, connection := range conns {
 		connection.tunnelClose(errors.New("tunnel disconnect"))
 	}
-
-	s.conns = map[int64]*connection{}
 }
 
 func (s *Session) sessionAdded(clientKey string, sessionKey int64) error {

@@ -303,6 +303,7 @@ agent 在 TLS 握手时按 SNI（透明模式无 SNI 时按原始目的 host）�
 - SOCKS5 无连接复用、每条连接常驻两个转发 goroutine，且长连接持续占用 `-socks5-limit` 名额；该上限应按「同时在线连接数」而非 QPS 估算。
 - 单个 rdgw client 与某个 server 实例之间复用一条 WS 隧道，所有虚拟连接共享该 TCP 连接；高并发场景应按区域部署多个 server 实例、让 client 分别接入，agent 侧按目标分发到不同 `server_addr`（当前配置文件为单 server 地址，多实例分发需在部署层用多个 Pod/配置分片实现）。
 - SSE 依赖响应逐块 flush；若 SSE 心跳间隔较长，需调大 server 的 `-http-idle-timeout`（默认 60s）或设为 0。WS 的 `101 Switching Protocols` 不受响应体空闲超时影响。
+- 透明/MITM 模式下 HTTP keep-alive 空闲超过 60s 会关闭连接，MITM TLS 握手超过 15s 会超时；这些内置默认值避免停滞连接长期占用 `max_concurrent` 槽位，当前版本未作为配置项暴露。
 
 ## 可观测性
 

@@ -43,6 +43,62 @@ func setupDummySession(t *testing.T, nConnections int) *Session {
 	return s
 }
 
+type blockingWriteWSConn struct {
+	fakeWSConn
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingWriteWSConn) WriteMessage(int, time.Time, []byte) error {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	return io.ErrClosedPipe
+}
+
+// TestSessionCloseDoesNotHoldLockWhileClosingConnections 验证 Session.Close 在锁外
+// 发送连接关闭消息，慢/阻塞的 WebSocket 写不会阻塞同会话的加锁操作。
+func TestSessionCloseDoesNotHoldLockWhileClosingConnections(t *testing.T) {
+	ws := &blockingWriteWSConn{started: make(chan struct{}), release: make(chan struct{})}
+	s := newSession(1, "client", ws)
+	conn := newConnection(7, s, "tcp", "example.test:80")
+	s.addConnection(7, conn)
+
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+
+	select {
+	case <-ws.started:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not attempt to write the tunnel error")
+	}
+
+	locked := make(chan struct{})
+	go func() {
+		s.Lock()
+		s.Unlock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+	case <-time.After(time.Second):
+		t.Fatal("Session lock remained held while Close was writing to the websocket")
+	}
+
+	close(ws.release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after releasing the websocket write")
+	}
+	if got := s.getConnection(7); got != nil {
+		t.Fatalf("connection 7 still registered after Close: %v", got)
+	}
+}
+
 func TestSession_connections(t *testing.T) {
 	t.Parallel()
 

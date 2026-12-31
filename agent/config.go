@@ -83,6 +83,9 @@ func loadConfig(args []string) (config, error) {
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
+	// 记录显式传入的命令行参数，用于区分「未设置」与「显式设置为 0（不限并发）」。
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	if cfg.ConfigFile != "" {
 		data, err := os.ReadFile(cfg.ConfigFile)
 		if err != nil {
@@ -151,7 +154,7 @@ func loadConfig(args []string) (config, error) {
 		}
 		cfg.DirectWithoutClientID = v
 	}
-	if *maxConcurrent > 0 {
+	if explicit["max-concurrent"] {
 		cfg.MaxConcurrent = *maxConcurrent
 	}
 	return cfg, cfg.validate()

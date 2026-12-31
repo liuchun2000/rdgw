@@ -172,7 +172,9 @@ func (a *agent) handleTransparentConn(ctx context.Context, conn net.Conn) {
 	pc := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(consumed), br)}
 	a.stats.mitmSessions.Add(1)
 	tlsConn := tls.Server(pc, a.ca.tlsConfig(hostOnly))
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	handshakeCtx, cancel := context.WithTimeout(ctx, a.tlsHandshakeTimeout)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 		a.logError("transparent_mitm_failed", "host", hostOnly, "error", err.Error())
 		return
 	}

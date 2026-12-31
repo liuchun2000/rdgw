@@ -91,7 +91,7 @@ func main() {
 
 		fmt.Printf("Attempting to connect to %s:%d...\n", targetHost, targetPort)
 
-		conn, err := net.Dial("tcp", fmt.Sprintf("%s:%d", targetHost, targetPort))
+		conn, err := net.Dial("tcp", net.JoinHostPort(targetHost, strconv.Itoa(targetPort)))
 		if err != nil {
 			fmt.Printf("Failed to connect: %v. Retrying in %v...\n", err, retryDelay)
 			time.Sleep(retryDelay)

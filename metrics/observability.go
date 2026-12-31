@@ -1,10 +1,49 @@
 package metrics
 
 import (
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
+
+// connectionAddrLabelLimit 限制连接类指标中不同 (clientkey, proto, addr) 组合的数量。
+// addr 来自调用方请求的目标地址，若原样作为标签会让时间序列基数随目标数量无界增长。
+const (
+	defaultConnectionAddrLabelLimit = 4096
+	connectionAddrOverflowLabel     = "__other__"
+)
+
+type connectionAddrKey struct {
+	clientKey, proto, addr string
+}
+
+var connectionAddrLabelState = struct {
+	sync.Mutex
+	admitted map[connectionAddrKey]struct{}
+	limit    int
+}{
+	admitted: make(map[connectionAddrKey]struct{}),
+	limit:    defaultConnectionAddrLabelLimit,
+}
+
+// connectionAddrLabel 对已准入的地址返回原 addr，超出上限的地址统一折叠到溢出桶。
+// 准入表在进程生命周期内只增不减：CounterVec 不会删除已创建的序列，
+// 若释放后重新准入新地址，累计计数器的序列数仍会无界增长。
+func connectionAddrLabel(clientKey, proto, addr string) string {
+	state := &connectionAddrLabelState
+	state.Lock()
+	defer state.Unlock()
+	key := connectionAddrKey{clientKey: clientKey, proto: proto, addr: addr}
+	if _, ok := state.admitted[key]; ok {
+		return addr
+	}
+	if len(state.admitted) >= state.limit {
+		return connectionAddrOverflowLabel
+	}
+	state.admitted[key] = struct{}{}
+	return addr
+}
 
 var longDurationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900}
 
@@ -130,7 +169,7 @@ func IncSMActiveConnections(clientKey, proto, addr string) {
 		ActiveConnections.With(prometheus.Labels{
 			"clientkey": clientKey,
 			"proto":     proto,
-			"addr":      addr,
+			"addr":      connectionAddrLabel(clientKey, proto, addr),
 		}).Inc()
 	}
 }
@@ -140,7 +179,7 @@ func DecSMActiveConnections(clientKey, proto, addr string) {
 		ActiveConnections.With(prometheus.Labels{
 			"clientkey": clientKey,
 			"proto":     proto,
-			"addr":      addr,
+			"addr":      connectionAddrLabel(clientKey, proto, addr),
 		}).Dec()
 	}
 }

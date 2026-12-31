@@ -42,6 +42,8 @@ func (s *Server) AddPeer(url, id, token string) {
 
 	if p, ok := s.peers[id]; ok {
 		if p.equals(peer) {
+			// 新 ctx 未交给 peer.start，直接返回前必须释放。
+			cancel()
 			return
 		}
 		p.cancel()
@@ -100,10 +102,12 @@ outer:
 		}
 
 		metrics.IncSMTotalAddPeerAttempt(p.id)
-		ws, resp, err := dialer.Dial(p.url, withProtocolVersion(headers, clientProtocolVersion))
+		ws, resp, err := dialer.DialContext(ctx, p.url, withProtocolVersion(headers, clientProtocolVersion))
 		if err != nil {
 			logrus.Errorf("Failed to connect to peer %s [local ID=%s]: %v", p.url, s.PeerID, err)
-			time.Sleep(5 * time.Second)
+			if sleep(ctx, 5*time.Second) != nil {
+				break outer
+			}
 			continue
 		}
 		metrics.IncSMTotalPeerConnected(p.id)
@@ -120,8 +124,12 @@ outer:
 			return d(ctx, parts[1], address)
 		}
 
+		// Serve 阻塞在 WebSocket 读循环上，不直接监听 ctx；RemovePeer 取消 ctx 时
+		// 需要主动关闭底层连接，否则要等读 deadline（PingWaitDuration）到期才退出。
+		stopClose := context.AfterFunc(ctx, func() { _ = ws.Close() })
 		s.sessions.addListener(session)
 		_, err = session.Serve(ctx)
+		stopClose()
 		s.sessions.removeListener(session)
 		session.Close()
 		metrics.IncSMTotalPeerDisConnected(p.id)
@@ -131,7 +139,9 @@ outer:
 		}
 
 		ws.Close()
-		time.Sleep(5 * time.Second)
+		if sleep(ctx, 5*time.Second) != nil {
+			break outer
+		}
 	}
 }
 

@@ -16,4 +16,6 @@ jobs:
       run: |
         go vet ./...
         (cd agent && go vet ./...)
+        # examples/fakek8s 是独立 Go 模块，不在根模块的 ./... 内，需在模块目录内单独校验。
+        (cd examples/fakek8s && go vet ./... && go build -o /dev/null .)
     - run: make test
