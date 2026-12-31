@@ -27,7 +27,7 @@ func main() {
 	flag.StringVar(&addr, "connect", "ws://localhost:8123/connect", "Address to connect to")
 	flag.StringVar(&id, "id", "foo", "Client ID")
 	flag.StringVar(&tokenFile, "token-file", "", "Client token file")
-	flag.BoolVar(&debug, "debug", true, "Debug logging")
+	flag.BoolVar(&debug, "debug", false, "Debug logging")
 	flag.Parse()
 	if tokenFile == "" {
 		logrus.Fatal("-token-file is required")

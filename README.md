@@ -125,7 +125,7 @@ make client
 
 The client example accepts `-id` (default `foo`), `-connect` (default
 `ws://localhost:8123/connect`), `-token-file` (required), and `-debug` (debug
-log level, enabled by default). Its token file contains the client token; the
+log level, disabled by default). Its token file contains the client token; the
 client sends it as `X-Tunnel-Token` together with `X-Tunnel-ID` during the
 WebSocket handshake. The example process keeps running and reconnects after a
 connection failure using cancellable exponential backoff with jitter; SIGINT
