@@ -266,6 +266,7 @@ func (a *agent) dialDirectHTTP(ctx context.Context, origDst string, conn net.Con
 		}
 		upstream = tlsUp
 	}
+	stripDirectHeaders(req.Header)
 	if err := req.Write(upstream); err != nil {
 		return false
 	}

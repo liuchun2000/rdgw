@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -220,6 +221,66 @@ func TestResolveProxyTargetLegacyMode(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestResolveProxyTargetLegacyValidation(t *testing.T) {
+	cases := []struct {
+		name       string
+		id, scheme string
+		wantScheme string
+		wantErr    string
+	}{
+		{name: "uppercase scheme", id: "foo", scheme: "HTTPS", wantScheme: "https"},
+		{name: "invalid client id with slash", id: "foo/bar", scheme: "http", wantErr: "invalid client ID"},
+		{name: "invalid client id too long", id: strings.Repeat("a", 129), scheme: "http", wantErr: "invalid client ID"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet,
+				"http://proxy:8124/client/foo/http/svc.internal:8443/a%2Fb?k=1", nil)
+			req.SetPathValue("id", tc.id)
+			req.SetPathValue("scheme", tc.scheme)
+			req.SetPathValue("host", "svc.internal:8443")
+			got, err := resolveProxyTarget(req)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("resolveProxyTarget error = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.scheme != tc.wantScheme {
+				t.Fatalf("scheme = %q, want %q", got.scheme, tc.wantScheme)
+			}
+			if got.pathEscaped != "/a%2Fb" || got.hostAuthority != "svc.internal:8443" {
+				t.Fatalf("unexpected target: %+v", got)
+			}
+		})
+	}
+}
+
+func TestParsePeers(t *testing.T) {
+	got, err := parsePeers("a:tok-a:wss://peer-a.example/connect, b:tok-b:ws://peer-b.example/connect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []peerSpec{
+		{id: "a", token: "tok-a", url: "wss://peer-a.example/connect"},
+		{id: "b", token: "tok-b", url: "ws://peer-b.example/connect"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parsePeers = %+v, want %+v", got, want)
+	}
+	if empty, err := parsePeers(""); err != nil || len(empty) != 0 {
+		t.Fatalf("empty peers = %+v, err=%v", empty, err)
+	}
+	for _, raw := range []string{"a:tok", "a::ws://x", ":tok:ws://x", "a:tok:", "a:tok:ws://x,", ",a:tok:ws://x"} {
+		if _, err := parsePeers(raw); err == nil {
+			t.Fatalf("parsePeers(%q) should fail", raw)
+		}
 	}
 }
 

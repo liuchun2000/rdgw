@@ -622,11 +622,13 @@ ports, application headers, `X-Proxy-Token` authentication, timeouts,
 concurrency limits, and WebSocket upgrades behave identically in both formats. The three routing headers
 and `X-Proxy-Token` are stripped before forwarding to the upstream target.
 
-Because the header format uses arbitrary target paths, the specific routes
-`/connect` and `/metrics` take precedence on the listener; avoid targeting an
-upstream path that starts with one of those reserved paths. Browsers cannot set
-custom headers on WebSocket connections, so the header format requires a
-non-browser client or a fronting reverse proxy that injects the headers.
+Because the header format uses arbitrary target paths, registered routes take
+precedence over the `/` fallback: in `single` mode `/connect` and `/metrics` are
+reserved, while in `split` mode only `/metrics` is reserved on the proxy listener
+(`/connect` there falls through to header routing). Avoid targeting those reserved
+paths. Browsers cannot set custom headers on WebSocket connections, so the header
+format requires a non-browser client or a fronting reverse proxy that injects the
+headers.
 
 When `-proxy-auth-file` is configured, add the caller token header:
 
@@ -837,8 +839,11 @@ curl -s -H 'X-Proxy-Token: caller-token-current' \
 Scrape it with any Prometheus-compatible collector. The main metric families
 are:
 
-> Note: Session metrics appear only after sessions or tunnel traffic have been
-> observed. An idle server may expose only Go runtime and promhttp metrics.
+> Note: Labeled session metrics appear only after sessions or tunnel traffic have
+> been observed. An idle server still exposes the unlabeled
+> `session_server_proxy_http_limit`, `session_server_proxy_socks5_limit` and
+> `session_server_proxy_socks5_session_duration_seconds` families alongside Go
+> runtime and promhttp metrics.
 
 - `session_server_total_add_websocket_session` /
   `total_remove_websocket_session`: client sessions added and removed,
@@ -861,9 +866,9 @@ are:
   HTTP/WebSocket proxy concurrency and configured limit (0 means unlimited).
 - `session_server_total_proxy_http_requests` and
   `session_server_proxy_http_request_duration_seconds`: request count and
-  duration, labeled by `scheme` and `outcome` (`2xx`/`3xx`/`4xx`/`5xx`,
+  duration, labeled by `scheme` and `outcome` (`1xx`/`2xx`/`3xx`/`4xx`/`5xx`,
   `auth_failed`, `method_not_allowed`, `limit_exceeded`, `invalid_target`,
-  `unknown`).
+  `not_found`, `unknown`).
 - `session_server_proxy_socks5_active_connections` / `proxy_socks5_limit`:
   current SOCKS5 connections holding a slot and configured limit.
 - `session_server_total_proxy_socks5_connections` and

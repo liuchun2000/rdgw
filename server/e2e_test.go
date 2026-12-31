@@ -1238,6 +1238,14 @@ func TestE2EHeaderModeHTTPProxy(t *testing.T) {
 	if legacyGot.Path != "/legacy" || legacyGot.Host != authority {
 		t.Fatalf("legacy forwarded request = %+v", legacyGot)
 	}
+
+	rec := httptest.NewRecorder()
+	promhttp.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	scrape := rec.Body.String()
+	if strings.Contains(scrape, `scheme="HTTP"`) ||
+		!strings.Contains(scrape, `session_server_total_proxy_http_requests{outcome="2xx",scheme="http"}`) {
+		t.Fatalf("uppercase Rdgw-Scheme must be normalized in metrics:\n%s", scrape)
+	}
 }
 
 func TestE2EHeaderModeAuthAndWebSocket(t *testing.T) {

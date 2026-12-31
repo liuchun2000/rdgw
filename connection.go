@@ -110,8 +110,9 @@ func (c *connection) Write(b []byte) (int, error) {
 
 	c.backPressure.Wait(cancel)
 	msg := newMessage(c.connID, b)
-	metrics.AddSMTotalTransmitBytesOnWS(c.session.clientKey, float64(len(msg.Bytes())))
-	return c.session.writeMessage(writeDeadline, msg)
+	n, err := c.session.writeMessage(writeDeadline, msg)
+	metrics.AddSMTotalTransmitBytesOnWS(c.session.clientKey, float64(n))
+	return n, err
 }
 
 func (c *connection) OnPause() {
@@ -171,7 +172,7 @@ func (c *connection) controlWriteDeadline() time.Time {
 func (c *connection) writeErr(err error) {
 	if err != nil {
 		msg := newErrorMessage(c.connID, err)
-		metrics.AddSMTotalTransmitErrorBytesOnWS(c.session.clientKey, float64(len(msg.Bytes())))
+		metrics.AddSMTotalTransmitErrorBytesOnWS(c.session.clientKey, float64(len(msg.bytes)))
 		deadline := time.Now().Add(SendErrorTimeout)
 		if _, err2 := c.session.writeMessage(deadline, msg); err2 != nil {
 			logrus.Warnf("[%d] encountered error %q while writing error %q to close remotedialer", c.connID, err2, err)

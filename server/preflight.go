@@ -17,6 +17,7 @@ type startupConfig struct {
 	socksAddr           string
 	clientAuthFile      string
 	proxyAuthFile       string
+	originAllowlistFile string
 	upstreamCAFile      string
 	verifyUpstream      bool
 	debug               bool
@@ -82,8 +83,8 @@ func (c startupConfig) startupSummary() []string {
 	if c.production {
 		mode = "production"
 	}
-	lines = append(lines, fmt.Sprintf("security: mode=%s client-auth=%s proxy-caller-auth=%s upstream-tls-verify=%t",
-		mode, fileState(c.clientAuthFile), fileState(c.proxyAuthFile), c.verifyUpstream))
+	lines = append(lines, fmt.Sprintf("security: mode=%s client-auth=%s proxy-caller-auth=%s origin-allowlist=%s upstream-tls-verify=%t",
+		mode, fileState(c.clientAuthFile), fileState(c.proxyAuthFile), fileState(c.originAllowlistFile), c.verifyUpstream))
 	return lines
 }
 

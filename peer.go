@@ -23,6 +23,7 @@ var (
 
 func (s *Server) AddPeer(url, id, token string) {
 	if s.PeerID == "" || s.PeerToken == "" {
+		logrus.Warn("AddPeer ignored: server PeerID and PeerToken must be set")
 		return
 	}
 

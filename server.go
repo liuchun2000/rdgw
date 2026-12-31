@@ -103,7 +103,8 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	clientVersion := protocolVersionFromHeader(req.Header)
-	responseHeader := withProtocolVersion(nil, negotiateProtocolVersion(serverProtocolVersion, clientVersion))
+	negotiatedVersion := negotiateProtocolVersion(serverProtocolVersion, clientVersion)
+	responseHeader := withProtocolVersion(nil, negotiatedVersion)
 
 	wsConn, err := upgrader.Upgrade(rw, req, responseHeader)
 	if err != nil {
@@ -112,7 +113,7 @@ func (s *Server) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	session := s.sessions.add(clientKey, wsConn, peer)
+	session := s.sessions.add(clientKey, wsConn, peer, negotiatedVersion)
 	session.auth = s.ClientConnectAuthorizer
 	defer s.sessions.remove(session)
 

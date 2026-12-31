@@ -1,8 +1,8 @@
-FROM registry.suse.com/bci/golang:1.26@sha256:f6f04957fbc16399c76b1e8266cc7d0f3b4a5434b824fb251d7e3ae559d6a910 AS builder
+FROM golang:1.27.5-alpine3.25 AS builder
 WORKDIR /app
 COPY . .
 RUN go mod download
-RUN go build -o /app/tcp-client main.go
+RUN CGO_ENABLED=0 go build -o /app/tcp-client main.go
 
 FROM registry.suse.com/bci/bci-micro:16.1@sha256:8e774758e9a9b081b777f4290a0779bdfe9d44f662793dd9fd1c5e79c8c5a156
 COPY --from=builder /app/tcp-client .

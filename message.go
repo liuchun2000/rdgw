@@ -63,6 +63,7 @@ type message struct {
 	connID      int64
 	messageType messageType
 	bytes       []byte
+	raw         []byte // 编码后的完整帧缓存，避免指标统计与实际发送重复拷贝
 	body        io.Reader
 	proto       string
 	address     string
@@ -222,11 +223,15 @@ func (m *message) Err() error {
 }
 
 func (m *message) Bytes() []byte {
-	return append(m.header(len(m.bytes)), m.bytes...)
+	if m.raw == nil {
+		m.raw = append(m.header(len(m.bytes)), m.bytes...)
+	}
+	return m.raw
 }
 
 func (m *message) header(space int) []byte {
-	buf := make([]byte, 24+space)
+	// 4 个 varint 最多各占 binary.MaxVarintLen64 字节，按上界预留避免极端值越界。
+	buf := make([]byte, 4*binary.MaxVarintLen64+space)
 	offset := 0
 	offset += binary.PutVarint(buf[offset:], m.id)
 	offset += binary.PutVarint(buf[offset:], m.connID)

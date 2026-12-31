@@ -201,6 +201,30 @@ func isControlledHeader(k string) bool {
 	}
 }
 
+// stripDirectHeaders 清除仅用于 rdgw 路由的入口头与 hop-by-hop 头，
+// 直连兜底不能把调用方凭据或代理跳头泄露给原始目标。
+func stripDirectHeaders(hdr http.Header) {
+	skip := hopByHopHeaders(hdr, strings.EqualFold(hdr.Get("Upgrade"), "websocket"))
+	for k := range hdr {
+		if skip[k] || isControlledHeader(k) {
+			hdr.Del(k)
+		}
+	}
+}
+
+// filterResponseHeaders 返回剔除 hop-by-hop 头后的响应头副本，
+// 101 升级响应保留 Connection/Upgrade 以维持协议升级语义。
+func filterResponseHeaders(hdr http.Header, keepUpgrade bool) http.Header {
+	skip := hopByHopHeaders(hdr, keepUpgrade)
+	out := hdr.Clone()
+	for k := range out {
+		if skip[k] {
+			out.Del(k)
+		}
+	}
+	return out
+}
+
 func hopByHopHeaders(hdr http.Header, keepUpgrade bool) map[string]bool {
 	skip := map[string]bool{
 		"Connection":          true,
@@ -383,6 +407,7 @@ func writeResponseConn(conn net.Conn, origHdr http.Header, resp *http.Response) 
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		// 101 升级：先写原始响应头，再把连接交给双向转发。
 		headerOnly := *resp
+		headerOnly.Header = filterResponseHeaders(resp.Header, true)
 		headerOnly.Body = nil
 		_ = headerOnly.Write(conn)
 		rwc, ok := resp.Body.(io.ReadWriteCloser)
@@ -397,7 +422,7 @@ func writeResponseConn(conn net.Conn, origHdr http.Header, resp *http.Response) 
 	// 原始连接必须保留 HTTP 消息分帧；Response.Write 会依据 ContentLength
 	// 和 TransferEncoding 自动写出 Content-Length 或 chunked 结束块。
 	out := *resp
-	out.Header = resp.Header.Clone()
+	out.Header = filterResponseHeaders(resp.Header, false)
 	if origHdr.Get("Connection") == "close" {
 		out.Header.Set("Connection", "close")
 	}

@@ -58,7 +58,7 @@ docker run --rm -p 18080:18080 \
   -config /etc/rdgw-agent/agent.json
 ```
 
-Example configuration file (command-line flags override fields with the same names):
+Example configuration file (kebab-case command-line flags such as `-server-addr` override the corresponding snake_case JSON fields such as `server_addr`):
 
 ```json
 {
@@ -283,14 +283,14 @@ During the TLS handshake the agent dynamically issues a leaf certificate for the
 | Parameter | Default | Effect |
 | --- | --- | --- |
 | Capacity | 4096 entries | Evicts the least recently used entry when full, keeping memory bounded |
-| Idle TTL | 24 hours | Only removes cold entries unused for over 24 hours; actively used hosts are not reissued due to TTL |
+| Idle TTL | 24 hours | Removes cold entries unused for over 24 hours lazily when a new certificate is issued; no background cleanup task, and actively used hosts are not reissued due to TTL |
 | Absolute age | 300 days | Forces reissue before the 365-day leaf validity expires, even for continuously active hosts |
 
 Implications for users:
 
 - Stable hosts keep the same cached certificate. A new certificate (and therefore a new leaf fingerprint) is issued on a cache miss, when a cold entry is revisited after eviction, or when the 300-day absolute age is reached.
 - Do not pin the leaf certificate fingerprint long term; pin the agent CA's SPKI hash instead, or add the domain to `bypass_hosts` to preserve the end-to-end certificate.
-- Random or forged SNIs cannot grow memory without bound, but the first handshake still costs one ECDSA key generation and signature. Cold entries are removed after 24 hours of inactivity, and LRU eviction caps the cache at 4096 entries.
+- Random or forged SNIs cannot grow memory without bound, but the first handshake still costs one ECDSA key generation and signature. Cold entries unused for over 24 hours are removed lazily on new certificate issuance, and LRU eviction caps the cache at 4096 entries.
 - The cache is not shared across Pods or agent restarts: a restart clears it and reissues certificates on demand (the CA chain stays the same), and replicas maintain independent caches.
 
 These thresholds are built-in defaults in this version and are not exposed as configuration flags.
