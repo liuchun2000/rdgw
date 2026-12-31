@@ -341,43 +341,17 @@ func writeResponseConn(conn net.Conn, origHdr http.Header, resp *http.Response) 
 		_ = rwc.Close()
 		return true
 	}
-	skip := hopByHopHeaders(resp.Header, false)
-	out := make(http.Header)
-	for k, values := range resp.Header {
-		if skip[k] {
-			continue
-		}
-		for _, v := range values {
-			out.Add(k, v)
-		}
-	}
+	// 原始连接必须保留 HTTP 消息分帧；Response.Write 会依据 ContentLength
+	// 和 TransferEncoding 自动写出 Content-Length 或 chunked 结束块。
+	out := *resp
+	out.Header = resp.Header.Clone()
 	if origHdr.Get("Connection") == "close" {
-		out.Set("Connection", "close")
+		out.Header.Set("Connection", "close")
 	}
-	line := fmt.Sprintf("HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
-	if err := writeString(conn, line); err != nil {
+	if err := out.Write(conn); err != nil {
 		return true
 	}
-	bw := bufio.NewWriter(conn)
-	if err := out.Write(bw); err != nil {
-		return true
-	}
-	if _, err := bw.WriteString("\r\n"); err != nil {
-		return true
-	}
-	if err := bw.Flush(); err != nil {
-		return true
-	}
-	_, _ = io.Copy(&connFlusher{conn: conn}, resp.Body)
 	return false
-}
-
-type connFlusher struct {
-	conn net.Conn
-}
-
-func (c *connFlusher) Write(p []byte) (int, error) {
-	return c.conn.Write(p)
 }
 
 func writeSimpleResponse(conn net.Conn, status int, msg string) error {
@@ -389,11 +363,6 @@ func writeSimpleResponse(conn net.Conn, status int, msg string) error {
 		Body:       io.NopCloser(strings.NewReader(msg + "\n")),
 	}
 	return resp.Write(conn)
-}
-
-func writeString(w io.Writer, s string) error {
-	_, err := io.WriteString(w, s)
-	return err
 }
 
 func hostWithoutPort(authority string) string {

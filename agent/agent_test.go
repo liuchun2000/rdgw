@@ -321,6 +321,43 @@ func TestExplicitProxyHTTPHeadersAndSpoofPrevention(t *testing.T) {
 	}
 }
 
+func TestWriteResponseConnChunked(t *testing.T) {
+	payload := bytes.Repeat([]byte("large-response-"), 1024)
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	resp := &http.Response{
+		StatusCode:       http.StatusOK,
+		ProtoMajor:       1,
+		ProtoMinor:       1,
+		Header:           http.Header{"Content-Type": []string{"application/octet-stream"}},
+		ContentLength:    -1,
+		TransferEncoding: []string{"chunked"},
+		Body:             io.NopCloser(bytes.NewReader(payload)),
+	}
+	done := make(chan struct{})
+	go func() {
+		writeResponseConn(serverConn, http.Header{}, resp)
+		close(done)
+	}()
+
+	got, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Body.Close()
+	body, err := io.ReadAll(got.Body)
+	if err != nil {
+		t.Fatalf("read chunked response: %v", err)
+	}
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("body length = %d, want %d", len(body), len(payload))
+	}
+	<-done
+}
+
 func TestExplicitProxyHTTPSMITM(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("secure:" + r.Host))
