@@ -55,6 +55,51 @@ func TestObservabilityMetricsExposed(t *testing.T) {
 	}
 }
 
+func TestConnectionAddrLabelBoundedCardinality(t *testing.T) {
+	Register()
+	state := &connectionAddrLabelState
+	state.Lock()
+	oldLimit := state.limit
+	state.admitted = make(map[connectionAddrKey]struct{})
+	state.limit = 2
+	state.Unlock()
+	t.Cleanup(func() {
+		state.Lock()
+		state.admitted = make(map[connectionAddrKey]struct{})
+		state.limit = oldLimit
+		state.Unlock()
+	})
+
+	if got := connectionAddrLabel("cap-client", "tcp", "a.test:80"); got != "a.test:80" {
+		t.Fatalf("first addr label = %q, want original addr", got)
+	}
+	if got := connectionAddrLabel("cap-client", "tcp", "b.test:80"); got != "b.test:80" {
+		t.Fatalf("second addr label = %q, want original addr", got)
+	}
+	if got := connectionAddrLabel("cap-client", "tcp", "c.test:80"); got != connectionAddrOverflowLabel {
+		t.Fatalf("overflow addr label = %q, want %q", got, connectionAddrOverflowLabel)
+	}
+	if got := connectionAddrLabel("cap-client", "tcp", "a.test:80"); got != "a.test:80" {
+		t.Fatalf("admitted addr label changed after cap reached: %q", got)
+	}
+
+	IncSMActiveConnections("cap-client", "tcp", "c.test:80")
+	IncSMTotalAddConnectionsForWS("cap-client", "tcp", "c.test:80")
+	DecSMActiveConnections("cap-client", "tcp", "c.test:80")
+
+	rec := httptest.NewRecorder()
+	promhttp.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		`session_server_active_connections{addr="__other__",clientkey="cap-client",proto="tcp"} 0`,
+		`session_server_total_add_connections{addr="__other__",clientkey="cap-client",proto="tcp"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing %q", want)
+		}
+	}
+}
+
 func TestConcurrentRegisterAndMetricUpdates(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(1)

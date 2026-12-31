@@ -1339,3 +1339,111 @@ func TestTransparentInvalidClientHelloDirectFallback(t *testing.T) {
 		t.Fatal("invalid ClientHello must not reach rdgw")
 	}
 }
+
+// TestServeConnHTTPClosesIdleConnection 验证 keep-alive 空闲连接会在
+// agentHTTPIdleTimeout 后关闭，避免长期占用 max_concurrent 槽位。
+func TestServeConnHTTPClosesIdleConnection(t *testing.T) {
+	old := agentHTTPIdleTimeout
+	agentHTTPIdleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { agentHTTPIdleTimeout = old })
+
+	f := newFakeRdgw(t, nil)
+	a, err := newAgent(baseConfig(f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer serverConn.Close()
+		a.serveConnHTTP(serverConn, bufio.NewReader(serverConn), "http", "example.test")
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle connection was not closed after agentHTTPIdleTimeout")
+	}
+}
+
+// TestConnectMITMHandshakeTimeout 验证显式代理 CONNECT 在 MITM TLS 握手阶段
+// 超时会主动关闭连接，不会无限占用并发槽位。
+func TestConnectMITMHandshakeTimeout(t *testing.T) {
+	old := agentTLSHandshakeTimeout
+	agentTLSHandshakeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { agentTLSHandshakeTimeout = old })
+
+	f := newFakeRdgw(t, nil)
+	_, listen := startTestAgent(t, baseConfig(f))
+
+	conn, err := net.Dial("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := fmt.Fprintf(conn, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(status, "200") {
+		t.Fatalf("CONNECT status = %q (err=%v), want 200", status, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read CONNECT headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+
+	// 不发送 TLS ClientHello，等待 agent 握手超时关闭连接。
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.ReadByte(); err == nil {
+		t.Fatal("connection stayed open after MITM TLS handshake timeout")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("agent did not close connection after TLS handshake timeout")
+	}
+}
+
+// TestProxyErrorResponseDoesNotLeakInternalError 验证代理失败时响应体不包含
+// 内部错误、目标路径或上游地址，避免信息泄露。
+func TestProxyErrorResponseDoesNotLeakInternalError(t *testing.T) {
+	f := newFakeRdgw(t, nil)
+	cfg := baseConfig(f)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := ln.Addr().String()
+	_ = ln.Close()
+	cfg.ServerAddr = "http://" + deadAddr
+	_, listen := startTestAgent(t, cfg)
+
+	client := &http.Client{Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) {
+		return url.Parse("http://" + listen)
+	}}}
+	resp, err := client.Get("http://example.test/secret-path?q=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	for _, leaked := range []string{"rdgw proxy round trip", deadAddr, "secret-path", "example.test"} {
+		if strings.Contains(string(body), leaked) {
+			t.Fatalf("error response leaked %q: %q", leaked, body)
+		}
+	}
+}

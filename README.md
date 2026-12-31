@@ -854,7 +854,12 @@ are:
   `total_remove_connections`: tunneled connections opened and closed,
   labeled by `clientkey`, `proto`, and `addr`.
 - `session_server_active_connections`: current active tunneled connections,
-  labeled by `clientkey`, `proto`, and `addr`.
+  labeled by `clientkey`, `proto`, and `addr`. To keep time-series cardinality
+  bounded, the process admits at most 4096 distinct `(clientkey, proto, addr)`
+  combinations; any further target addresses are aggregated under
+  `addr="__other__"` (both active gauge and cumulative counters use the same
+  bucket). If you need different aggregation, drop or rewrite the `addr` label
+  in Prometheus `metric_relabel_configs`.
 - `session_server_total_transmit_bytes` /
   `session_server_total_receive_bytes` /
   `session_server_total_transmit_error_bytes`: tunnel traffic volume per

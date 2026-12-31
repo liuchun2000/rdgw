@@ -23,6 +23,13 @@ const (
 	proxyTokenHeader = "X-Proxy-Token"
 )
 
+// 空闲与 TLS 握手超时上限，避免慢连接或空闲 keep-alive 长期占用 max_concurrent 槽位。
+// 声明为变量以便测试缩短等待时间。
+var (
+	agentHTTPIdleTimeout     = 60 * time.Second
+	agentTLSHandshakeTimeout = 15 * time.Second
+)
+
 // agent 持有到 rdgw server 的复用连接池、MITM CA 与并发闸门。
 type agent struct {
 	cfg             config
@@ -293,7 +300,7 @@ func (a *agent) serveHTTP(w http.ResponseWriter, req *http.Request, origScheme, 
 		a.logError("http_proxy_failed", "mode", a.cfg.Mode, "method", req.Method, "host", origHost,
 			"scheme", origScheme, "status", http.StatusBadGateway,
 			"duration_ms", time.Since(start).Milliseconds(), "error", safeError(err))
-		http.Error(w, "rdgw proxy failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "rdgw proxy failed", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -362,10 +369,15 @@ func relayHTTPUpgrade(w http.ResponseWriter, resp *http.Response) error {
 // 用于透明拦截的明文连接与 MITM 解密后的 TLS 连接。
 func (a *agent) serveConnHTTP(conn net.Conn, br *bufio.Reader, defaultScheme, defaultHost string) {
 	for {
+		// 等待下一个请求头期间设置空闲超时，读完请求头后清除，避免影响长连接请求体/流式传输。
+		if agentHTTPIdleTimeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(agentHTTPIdleTimeout))
+		}
 		req, err := http.ReadRequest(br)
 		if err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Time{})
 		if a.forwardOneHTTPRequest(conn, req, defaultScheme, defaultHost) {
 			return
 		}
@@ -391,7 +403,7 @@ func (a *agent) forwardOneHTTPRequest(conn net.Conn, req *http.Request, defaultS
 		a.logError("http_proxy_failed", "mode", a.cfg.Mode, "method", req.Method, "host", origHost,
 			"scheme", scheme, "status", http.StatusBadGateway,
 			"duration_ms", time.Since(start).Milliseconds(), "error", safeError(err))
-		_ = writeSimpleResponse(conn, http.StatusBadGateway, "rdgw proxy failed: "+err.Error())
+		_ = writeSimpleResponse(conn, http.StatusBadGateway, "rdgw proxy failed")
 		return true
 	}
 	a.stats.httpRequests.Add(1)
