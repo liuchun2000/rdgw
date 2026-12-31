@@ -170,13 +170,20 @@ initContainers:
       - |
         iptables -t nat -N RDGW_AGENT || true
         iptables -t nat -F RDGW_AGENT
-        iptables -t nat -A OUTPUT -p tcp -j RDGW_AGENT
+        iptables -t nat -C OUTPUT -p tcp -j RDGW_AGENT 2>/dev/null || \
+          iptables -t nat -I OUTPUT 1 -p tcp -j RDGW_AGENT
         iptables -t nat -A RDGW_AGENT -m owner --uid-owner 10001 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 127.0.0.0/8 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 169.254.169.254/32 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 10.233.0.0/16 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 10.96.0.0/12 -j RETURN
         iptables -t nat -A RDGW_AGENT -d 10.0.0.10/32 -j RETURN
+        # Linux <4.18 with iptables-nft requires PREROUTING/POSTROUTING NAT hooks
+        # for reply-side NAT binding of OUTPUT REDIRECT; RETURN does not alter traffic.
+        iptables -t nat -C PREROUTING -j RETURN 2>/dev/null || \
+          iptables -t nat -A PREROUTING -j RETURN
+        iptables -t nat -C POSTROUTING -j RETURN 2>/dev/null || \
+          iptables -t nat -A POSTROUTING -j RETURN
         iptables -t nat -A RDGW_AGENT -p tcp -j REDIRECT --to-ports 18080
 containers:
   - name: rdgw-agent
@@ -205,6 +212,7 @@ Notes:
 - `10.233.0.0/16` and `10.96.0.0/12` are example Pod CIDR and Service ClusterIP CIDR; replace them with your actual cluster CIDRs (Headless Services resolve to Pod IPs, covered by Pod CIDR; ClusterIPs are covered by Service CIDR). Excluding both avoids the ordering pitfall where kube-proxy DNATs a ClusterIP to a Pod IP in `nat/OUTPUT` before the Service CIDR match. Add a `RETURN` for the node IP range as well if direct access to nodes is needed.
 - **Non-overlapping CIDRs are a prerequisite**: the server-side Kubernetes Pod/Service CIDRs must not overlap any rdgw client's internal network. Otherwise, IPs in that client network are let through by the local CIDR rules and never reach the agent. Allocate a dedicated range for the server side during address planning.
 - With `REDIRECT`, the agent reads the original destination `IP:Port` via `SO_ORIG_DST` on Linux, avoiding misclassification of non-443 ports; non-Linux platforms fall back to `SNI:443`.
+- On Linux kernels older than 4.18 with `iptables-nft`, empty `PREROUTING`/`POSTROUTING` NAT hooks must be registered; otherwise an `OUTPUT` `REDIRECT` matches the rule but the TCP handshake times out. These `RETURN` rules do not alter traffic, and no changes to `ip_forward`, `route_localnet`, `rp_filter`, or a privileged InitContainer are needed. Do not mix `iptables-legacy` and `iptables-nft` NAT rules in the same netns: kernels before 4.18 cannot register both sets of NAT hooks.
 - UDP (DNS), ICMP, Unix domain sockets, and HTTP/3 (QUIC/UDP 443) are unaffected by TCP redirection.
 - `PodSecurity restricted` forbids `NET_ADMIN`; in that case perform redirection at the node level with Istio CNI / Cilium, or use explicit proxy mode only.
 - Any container in the same netns with `CAP_NET_ADMIN` can delete these rules, so do not treat sidecar interception as a strong security boundary; combine it with `NetworkPolicy` to restrict egress.
