@@ -3,11 +3,13 @@ package rdgw
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,5 +175,131 @@ func TestConnectionByteMetricsCountPayloadOnly(t *testing.T) {
 	}
 	if got := clientMetricValue(t, rxName, key) - beforeRx; got != float64(len(payload)) {
 		t.Fatalf("receive bytes = %v, want %d (payload only)", got, len(payload))
+	}
+}
+
+func TestConnectionWriteChunksLargePayload(t *testing.T) {
+	s := setupDummySession(t, 0)
+	conn := newConnection(getDummyConnectionID(), s, "test", "test")
+	peer := newConnection(getDummyConnectionID(), s, "test", "test")
+	payload := make([]byte, maxBufferLimit+1)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+
+	var frames [][]byte
+	var parseErr error
+	s.conn = &fakeWSConn{
+		writeMessageCallback: func(_ int, _ time.Time, data []byte) error {
+			msg, err := newServerMessage(bytes.NewReader(data))
+			if err != nil {
+				parseErr = err
+				return err
+			}
+			if msg.messageType != Data {
+				return nil
+			}
+			chunk, err := io.ReadAll(msg.body)
+			if err != nil {
+				parseErr = err
+				return err
+			}
+			if msg.connID != conn.connID {
+				parseErr = errors.New("unexpected connID")
+				return parseErr
+			}
+			if len(chunk) > maxDataChunkSize {
+				parseErr = errors.New("frame exceeds maxDataChunkSize")
+				return parseErr
+			}
+			frames = append(frames, chunk)
+			return nil
+		},
+	}
+
+	n, err := conn.Write(payload)
+	if err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	if n != len(payload) {
+		t.Fatalf("Write() = %d, want %d", n, len(payload))
+	}
+	if parseErr != nil {
+		t.Fatalf("parse frame: %v", parseErr)
+	}
+	if len(frames) != 5 {
+		t.Fatalf("frame count = %d, want 5", len(frames))
+	}
+
+	// 逐帧投递到对端 readBuffer 并同步消费，验证 4 MiB 缓冲与背压不误杀大块写入。
+	got := make([]byte, len(payload))
+	offset := 0
+	for _, frame := range frames {
+		if err := peer.OnData(bytes.NewReader(frame)); err != nil {
+			t.Fatalf("OnData() error = %v", err)
+		}
+		if _, err := io.ReadFull(peer, got[offset:offset+len(frame)]); err != nil {
+			t.Fatalf("ReadFull() error = %v", err)
+		}
+		offset += len(frame)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("tunneled payload differs from written payload")
+	}
+}
+
+func TestConnectionWriteChunkFailureReturnsWrittenBytes(t *testing.T) {
+	s := setupDummySession(t, 0)
+	conn := newConnection(getDummyConnectionID(), s, "test", "test")
+	writeErr := errors.New("second chunk failed")
+	frames := 0
+	s.conn = &fakeWSConn{
+		writeMessageCallback: func(int, time.Time, []byte) error {
+			frames++
+			if frames > 1 {
+				return writeErr
+			}
+			return nil
+		},
+	}
+
+	payload := make([]byte, maxDataChunkSize*2)
+	n, err := conn.Write(payload)
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("Write() error = %v, want %v", err, writeErr)
+	}
+	if n != maxDataChunkSize {
+		t.Fatalf("Write() = %d, want %d", n, maxDataChunkSize)
+	}
+}
+
+func TestConnectionWriteChunksRespectBackPressure(t *testing.T) {
+	s := setupDummySession(t, 0)
+	conn := newConnection(getDummyConnectionID(), s, "test", "test")
+	var resumed atomic.Bool
+	frames := 0
+	s.conn = &fakeWSConn{
+		writeMessageCallback: func(int, time.Time, []byte) error {
+			frames++
+			if frames == 1 {
+				conn.OnPause()
+				go func() {
+					time.Sleep(20 * time.Millisecond)
+					resumed.Store(true)
+					conn.OnResume()
+				}()
+			} else if !resumed.Load() {
+				return errors.New("chunk written before backpressure resume")
+			}
+			return nil
+		},
+	}
+
+	payload := make([]byte, maxDataChunkSize*2)
+	if n, err := conn.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("Write() = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	if frames != 2 {
+		t.Fatalf("frame count = %d, want 2", frames)
 	}
 }

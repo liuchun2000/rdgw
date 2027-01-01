@@ -12,6 +12,10 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// maxDataChunkSize 限制单条 Data 消息的数据量，使其连同帧头远低于对端
+// WebSocket 的 4 MiB 读上限；大块写入按此切分后仍逐条复用现有缓冲与背压机制。
+const maxDataChunkSize = MaxBuffer / 2
+
 type connection struct {
 	err           error
 	errMu         sync.Mutex
@@ -94,25 +98,39 @@ func (c *connection) Write(b []byte) (int, error) {
 		}
 		return 0, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	writeDeadline := c.GetWriteDeadline()
-	if !writeDeadline.IsZero() {
-		ctx, cancel = context.WithDeadline(ctx, writeDeadline)
-		defer cancel()
-		go func(ctx context.Context) {
-			<-ctx.Done()
-			if ctx.Err() == context.DeadlineExceeded {
-				c.Close()
-			}
-		}(ctx)
+	total := 0
+	for total < len(b) {
+		end := min(total+maxDataChunkSize, len(b))
+		// 每个分片独立建立写超时监视：backPressure.Wait 被唤醒时会取消该 context，
+		// 共享同一个 context 会让前一片的取消导致后续暂停等待失去 deadline 保护。
+		waitCancel := func() {}
+		if !writeDeadline.IsZero() {
+			ctx, cancel := context.WithDeadline(context.Background(), writeDeadline)
+			waitCancel = cancel
+			go func() {
+				<-ctx.Done()
+				if ctx.Err() == context.DeadlineExceeded {
+					c.Close()
+				}
+			}()
+		}
+		c.backPressure.Wait(waitCancel)
+		msg := newMessage(c.connID, b[total:end])
+		n, err := c.session.writeMessage(writeDeadline, msg)
+		waitCancel()
+		metrics.AddSMTotalTransmitBytesOnWS(c.session.clientKey, float64(n))
+		if n > 0 {
+			total += n
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
 	}
-
-	c.backPressure.Wait(cancel)
-	msg := newMessage(c.connID, b)
-	n, err := c.session.writeMessage(writeDeadline, msg)
-	metrics.AddSMTotalTransmitBytesOnWS(c.session.clientKey, float64(n))
-	return n, err
+	return total, nil
 }
 
 func (c *connection) OnPause() {
