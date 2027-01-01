@@ -32,7 +32,7 @@ func main() {
 	flag.StringVar(&id, "id", "foo", "Client ID")
 	flag.StringVar(&tokenFile, "token-file", "", "Client token file")
 	flag.StringVar(&allowlist, "target-allowlist-file", "", "JSON file of allowed target hosts and ports")
-	flag.BoolVar(&targetDialLog, "target-dial-log", false, "Log denied target dials without request paths or credentials")
+	flag.BoolVar(&targetDialLog, "target-dial-log", false, "Log denied targets and dial errors without request paths or credentials")
 	flag.BoolVar(&debug, "debug", false, "Debug logging")
 	flag.Parse()
 	if tokenFile == "" {

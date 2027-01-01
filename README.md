@@ -126,7 +126,7 @@ make client
 The client example accepts `-id` (default `foo`), `-connect` (default
 `ws://localhost:8123/connect`), `-token-file` (required), `-debug` (debug
 log level, disabled by default), `-target-allowlist-file` (optional target
-allowlist), and `-target-dial-log` (log denied targets, disabled by default).
+allowlist), and `-target-dial-log` (log denied targets and dial failures, disabled by default).
 Its token file contains the client token; the client sends it as
 `X-Tunnel-Token` together with `X-Tunnel-ID` during the WebSocket handshake.
 The example process keeps running and reconnects after a connection failure

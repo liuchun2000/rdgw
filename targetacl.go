@@ -160,7 +160,7 @@ func (a *TargetACL) AllowResolved(proto, host, ip string, port int) bool {
 	return false
 }
 
-// Dial 在 client 所在网络解析一次目标并直接用该 IP 拨号，避免策略校验与拨号之间发生 DNS 漂移。
+// Dial 在 client 所在网络解析一次目标并依次尝试各解析 IP，避免策略校验与拨号之间发生 DNS 漂移。
 func (a *TargetACL) Dial(ctx context.Context, proto, address string) (net.Conn, error) {
 	if a == nil || a.policy == nil || a.policy.Targets == nil {
 		var d net.Dialer
@@ -178,35 +178,76 @@ func (a *TargetACL) Dial(ctx context.Context, proto, address string) (net.Conn, 
 	if err != nil {
 		return nil, fmt.Errorf("resolve target host %q: %w", host, err)
 	}
+	return a.dialResolved(ctx, proto, address, host, portStr, port, ips)
+}
+
+// dialResolved 逐 IP 执行策略校验与拨号；策略拒绝与拨号失败分别记录，不共用错误槽位。
+// ErrTargetNotAllowed 仅表示所有候选 IP 均被策略拒绝、未发起任何本地拨号。
+func (a *TargetACL) dialResolved(ctx context.Context, proto, address, host, portStr string, port int, ips []net.IPAddr) (net.Conn, error) {
+	if len(ips) == 0 {
+		err := fmt.Errorf("no addresses resolved for target %q", address)
+		a.logDialError(proto, address, err)
+		return nil, err
+	}
 	var d net.Dialer
-	var lastErr error
+	var deniedIPs []string
+	var dialErrs []error
 	for _, ipAddr := range ips {
 		ip := ipAddr.IP.String()
 		if !a.AllowResolved(proto, host, ip, port) {
-			lastErr = fmt.Errorf("target not allowed: %s (%s)", address, ip)
+			deniedIPs = append(deniedIPs, ip)
 			continue
 		}
 		conn, err := d.DialContext(ctx, proto, net.JoinHostPort(ip, portStr))
 		if err == nil {
 			return conn, nil
 		}
-		lastErr = err
+		dialErrs = append(dialErrs, err)
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("target not allowed: %s", address)
+	if len(deniedIPs) > 0 {
+		a.logDeny(proto, address, deniedIPs...)
 	}
-	a.logDeny(proto, address)
-	return nil, lastErr
+	if len(dialErrs) > 0 {
+		a.logDialError(proto, address, dialErrs...)
+	}
+	switch {
+	case len(dialErrs) == 0:
+		return nil, fmt.Errorf("%w: %s (%s)", ErrTargetNotAllowed, address, strings.Join(deniedIPs, ","))
+	case len(deniedIPs) == 0:
+		return nil, fmt.Errorf("dial target %s failed: %w", address, dialErrs[0])
+	default:
+		return nil, fmt.Errorf("dial target %s failed: denied IPs %s; %w", address, strings.Join(deniedIPs, ","), errors.Join(dialErrs...))
+	}
 }
 
-func (a *TargetACL) logDeny(proto, address string) {
-	if a != nil && a.LogDeny {
-		logrus.WithFields(logrus.Fields{
-			"proto":   proto,
-			"address": address,
-			"result":  "deny",
-		}).Warn("target access denied")
+func (a *TargetACL) logDeny(proto, address string, ips ...string) {
+	if a == nil || !a.LogDeny {
+		return
 	}
+	fields := logrus.Fields{
+		"proto":   proto,
+		"address": address,
+		"result":  "deny",
+	}
+	if len(ips) > 0 {
+		fields["denied_ips"] = strings.Join(ips, ",")
+	}
+	logrus.WithFields(fields).Warn("target access denied")
+}
+
+func (a *TargetACL) logDialError(proto, address string, errs ...error) {
+	if a == nil || !a.LogDeny {
+		return
+	}
+	fields := logrus.Fields{
+		"proto":   proto,
+		"address": address,
+		"result":  "dial_error",
+	}
+	if len(errs) > 0 {
+		fields["error"] = errors.Join(errs...).Error()
+	}
+	logrus.WithFields(fields).Warn("target dial failed")
 }
 
 func (p *targetPolicy) allowsByName(host string, port int) bool {
