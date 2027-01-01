@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -15,6 +16,23 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
 
 func TestLoadToken(t *testing.T) {
 	dir := t.TempDir()
@@ -91,7 +109,10 @@ func TestClientMainTokenValidation(t *testing.T) {
 	if err := os.WriteFile(empty, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, want string; args []string }{
+	for _, tc := range []struct {
+		name, want string
+		args       []string
+	}{
 		{"missing flag", "-token-file is required", nil},
 		{"missing file", "read token file", []string{"-token-file", filepath.Join(dir, "absent")}},
 		{"empty file", "client token file is empty", []string{"-token-file", empty}},
@@ -158,6 +179,109 @@ func TestClientMainSendsTunnelHeaders(t *testing.T) {
 	}
 	if got := received.Get("X-Tunnel-Token"); got != "e2e-token" {
 		t.Fatalf("X-Tunnel-Token = %q, want e2e-token", got)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not stop on SIGTERM")
+	}
+	if exitErr != nil {
+		t.Fatalf("client exit error = %v, output = %s", exitErr, output.String())
+	}
+}
+
+func TestClientMainTargetAllowlistValidationAndSIGHUPReload(t *testing.T) {
+	bin := buildClientBinary(t)
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "token")
+	aclPath := filepath.Join(dir, "allowlist.json")
+	if err := os.WriteFile(tokenPath, []byte("acl-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	valid := []byte(`{"targets": [{"hosts": ["*.svc.internal"], "ports": [443]}]}`)
+	if err := os.WriteFile(aclPath, valid, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 非法白名单在启动时直接失败。
+	if err := os.WriteFile(aclPath, []byte(`{"targets": [`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(bin, "-token-file", tokenPath, "-target-allowlist-file", aclPath).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "parse target allowlist") {
+		t.Fatalf("invalid allowlist should fail startup, err=%v output=%s", err, out)
+	}
+	if err := os.WriteFile(aclPath, valid, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	connected := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+		http.Error(w, "stop", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	cmd := exec.Command(bin, "-connect", "ws"+strings.TrimPrefix(srv.URL, "http")+"/connect",
+		"-id", "acl-id", "-token-file", tokenPath, "-target-allowlist-file", aclPath, "-target-dial-log")
+	var output lockedBuffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var exitErr error
+	go func() { exitErr = cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		_ = cmd.Process.Kill()
+		<-done
+	})
+
+	select {
+	case <-connected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("client did not connect to tunnel endpoint")
+	}
+
+	// 非法重载保留旧快照，进程继续运行；合法重载生效。
+	if err := os.WriteFile(aclPath, []byte(`{"targets": [`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(output.String(), "keeping previous snapshot") {
+		if time.Now().After(deadline) {
+			t.Fatalf("SIGHUP invalid reload did not report failure, output=%s", output.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.WriteFile(aclPath, []byte(`{"targets": [{"hosts": ["db.internal"], "ports": [3306]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for !strings.Contains(output.String(), "target allowlist reloaded") {
+		if time.Now().After(deadline) {
+			t.Fatalf("SIGHUP valid reload did not report success, output=%s", output.String())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {

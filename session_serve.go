@@ -50,10 +50,12 @@ func (s *Session) serveMessage(ctx context.Context, reader io.Reader) error {
 	return nil
 }
 
-// clientConnect accepts a new connection request, dialing back to establish the connection
+// clientConnect accepts a new connection request, dialing back to establish the connection.
+// 鉴权拒绝只关闭当前虚拟连接并通知对端，不中断承载其他连接的 WS 会话。
 func (s *Session) clientConnect(ctx context.Context, message *message) error {
 	if s.auth == nil || !s.auth(message.proto, message.address) {
-		return errors.New("connect not allowed")
+		_, _ = s.writeMessage(controlErrorDeadline(), newErrorMessage(message.connID, ErrTargetNotAllowed))
+		return nil
 	}
 
 	conn := newConnection(message.connID, s, message.proto, message.address)

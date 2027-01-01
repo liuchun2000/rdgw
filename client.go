@@ -22,6 +22,10 @@ type ConnectOpts struct {
 
 	// URL, when set, is consulted before every attempt and overrides wsURL.
 	URL func() string
+
+	// LocalDialer, when set, replaces the default net.Dialer used to dial targets
+	// on behalf of the remote side.
+	LocalDialer Dialer
 }
 
 // dialError marks a failed handshake rather than a dropped tunnel.
@@ -48,9 +52,11 @@ func ClientConnectWithOpts(ctx context.Context, wsURL string, headers http.Heade
 	auth ConnectAuthorizer, onConnect func(context.Context, *Session) error, opts *ConnectOpts) error {
 	var backoff Backoff
 	var urlFor func() string
+	var localDialer Dialer
 	if opts != nil {
 		backoff = opts.Backoff
 		urlFor = opts.URL
+		localDialer = opts.LocalDialer
 	}
 
 	for attempt := 0; ; attempt++ {
@@ -61,7 +67,7 @@ func ClientConnectWithOpts(ctx context.Context, wsURL string, headers http.Heade
 			url = urlFor()
 		}
 
-		err := ConnectToProxy(ctx, url, headers, auth, dialer, onConnect)
+		err := ConnectToProxyWithDialer(ctx, url, headers, auth, dialer, localDialer, onConnect)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
