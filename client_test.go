@@ -3,12 +3,15 @@ package rdgw
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // A failed handshake must be retried, and cancellation must end the loop.
@@ -141,5 +144,49 @@ func TestClientConnectWithOptsFallsBackToWsURL(t *testing.T) {
 		if p != "/connect" {
 			t.Errorf("attempt %d path = %q, want %q", i+1, p, "/connect")
 		}
+	}
+}
+
+// ConnectOpts.LocalDialer must replace the default dialer for target connections.
+func TestClientConnectWithOptsUsesLocalDialer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dialed := make(chan string, 1)
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		msg := newConnect(7, "tcp", "target.internal:443")
+		if _, err := msg.WriteTo(defaultDeadline(), newWSConn(ws)); err != nil {
+			return
+		}
+		_, _, _ = ws.ReadMessage()
+		cancel()
+	}))
+	defer srv.Close()
+
+	localDialer := func(ctx context.Context, proto, address string) (net.Conn, error) {
+		dialed <- proto + "/" + address
+		a, b := net.Pipe()
+		_ = b.Close()
+		return a, nil
+	}
+	err := ClientConnectWithOpts(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil, nil,
+		func(string, string) bool { return true }, nil,
+		&ConnectOpts{Backoff: Backoff{Min: time.Millisecond}, LocalDialer: localDialer})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ClientConnectWithOpts() = %v, want context.Canceled", err)
+	}
+	select {
+	case got := <-dialed:
+		if got != "tcp/target.internal:443" {
+			t.Fatalf("localDialer called with %q", got)
+		}
+	default:
+		t.Fatal("localDialer was not called")
 	}
 }

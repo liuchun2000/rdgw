@@ -124,12 +124,17 @@ make client
 ```
 
 The client example accepts `-id` (default `foo`), `-connect` (default
-`ws://localhost:8123/connect`), `-token-file` (required), and `-debug` (debug
-log level, disabled by default). Its token file contains the client token; the
-client sends it as `X-Tunnel-Token` together with `X-Tunnel-ID` during the
-WebSocket handshake. The example process keeps running and reconnects after a
-connection failure using cancellable exponential backoff with jitter; SIGINT
-and SIGTERM stop the reconnect loop.
+`ws://localhost:8123/connect`), `-token-file` (required), `-debug` (debug
+log level, disabled by default), `-target-allowlist-file` (optional target
+allowlist), and `-target-dial-log` (log denied targets, disabled by default).
+Its token file contains the client token; the client sends it as
+`X-Tunnel-Token` together with `X-Tunnel-ID` during the WebSocket handshake.
+The example process keeps running and reconnects after a connection failure
+using cancellable exponential backoff with jitter; SIGINT and SIGTERM stop the
+reconnect loop. SIGHUP reloads the target allowlist atomically, keeping the
+previous snapshot if the new file is invalid. See
+[docs/t1-target-acl-design.md](docs/t1-target-acl-design.md) for the allowlist
+format and matching semantics.
 
 ### Usage modes
 
@@ -955,9 +960,15 @@ mvn compile exec:java -Dexec.mainClass=com.liuchun2000.rdgw.examples.SimpleExamp
 - Connect control messages are limited to 266 bytes. Oversized target addresses
   are rejected instead of being truncated.
 - Peer TLS verification can be configured with `-peer-ca-file`; without it,
-  peer certificates must chain to the system CA store. Client-side outbound
-  target allowlists are intentionally not provided; client requests use the
-  same network access as direct requests from the client host.
+  peer certificates must chain to the system CA store. By default the example
+  client uses the same network access as direct requests from the client host;
+  when `-target-allowlist-file` is unset, no allowlist authorizer or custom
+  dialer is installed, preserving the original dialing behavior.
+  `-target-allowlist-file` restricts which targets can be dialed through the
+  tunnel (exact host, `*.suffix`, CIDR, optional ports). Rules for host names
+  and resolved-IP CIDRs are combined with OR, so a domain matching a host rule
+  is allowed regardless of its resolved subnet, and a domain matching a CIDR
+  via its resolved IP is allowed even if the domain is not listed.
 - The server does not originate WebSocket ping frames for client sessions. It
   relies on the client sending periodic ping frames; the example client does
   this automatically. Custom clients must implement the same heartbeat or the

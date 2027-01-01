@@ -59,6 +59,64 @@ func TestSession_clientConnect(t *testing.T) {
 	}
 }
 
+func TestSession_clientConnectDeniedKeepsSessionAlive(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var frames [][]byte
+	s := newSession(1, "client", fakeWSConn{
+		writeMessageCallback: func(_ int, _ time.Time, data []byte) error {
+			frames = append(frames, append([]byte(nil), data...))
+			return nil
+		},
+	})
+	s.client = true
+	s.auth = func(proto, address string) bool { return proto == "tcp" && address == "allowed.internal:443" }
+	dialed := make(chan string, 1)
+	s.dialer = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialed <- address
+		a, b := net.Pipe()
+		_ = b.Close()
+		return a, nil
+	}
+
+	deniedID := getDummyConnectionID()
+	if err := s.clientConnect(ctx, newConnect(deniedID, "tcp", "denied.internal:443")); err != nil {
+		t.Fatalf("denied connect must not abort session: %v", err)
+	}
+	if len(frames) != 1 {
+		t.Fatalf("expected one error frame, got %d", len(frames))
+	}
+	msg, err := newServerMessage(bytes.NewReader(frames[0]))
+	if err != nil {
+		t.Fatalf("decode error frame: %v", err)
+	}
+	if msg.messageType != Error || msg.connID != deniedID || msg.Err() == nil || msg.Err().Error() != ErrTargetNotAllowed.Error() {
+		t.Fatalf("unexpected error frame: type=%d connID=%d err=%v", msg.messageType, msg.connID, msg.Err())
+	}
+	if s.getConnection(deniedID) != nil {
+		t.Fatal("denied connection must not be registered")
+	}
+	select {
+	case addr := <-dialed:
+		t.Fatalf("denied connect must not dial local target, dialed %s", addr)
+	default:
+	}
+
+	allowedID := getDummyConnectionID()
+	if err := s.clientConnect(ctx, newConnect(allowedID, "tcp", "allowed.internal:443")); err != nil {
+		t.Fatalf("allowed connect after denial failed: %v", err)
+	}
+	select {
+	case addr := <-dialed:
+		if addr != "allowed.internal:443" {
+			t.Fatalf("unexpected dial target %q", addr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for allowed dial")
+	}
+}
+
 func TestSession_addRemoveRemoteClient(t *testing.T) {
 	s := setupDummySession(t, 0)
 	clientKey, sessionKey := "test", rand.Int()
