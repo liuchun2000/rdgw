@@ -548,6 +548,54 @@ The example server does not terminate TLS itself. Plain `ws://` is suitable only
 for local or controlled-network testing. Production deployments should expose
 only `/connect` through the TLS-terminating reverse proxy.
 
+### Client target allowlist
+
+The example client can restrict which destinations are dialed through the
+tunnel. Configure `-target-allowlist-file` with a JSON policy of allowed hosts
+or CIDRs and optional ports:
+
+```json
+{
+  "targets": [
+    {"hosts": ["api.prod.internal", "*.svc.internal", "10.20.0.0/16"], "ports": [80, 443, "8000-8999"]},
+    {"hosts": ["db.prod.internal"], "ports": [3306]}
+  ]
+}
+```
+
+```shell
+./client/client \
+  -id foo \
+  -token-file ./conf/foo.token \
+  -connect wss://public.example.com/connect \
+  -target-allowlist-file ./conf/target-allowlist.json \
+  -target-dial-log
+```
+
+Host patterns support exact names, `*.suffix` (including the bare domain), and
+IPv4/IPv6 CIDRs; `ports` accepts single ports or `start-end` ranges and is
+optional. Host rules and resolved-IP CIDR rules are combined with OR: a listed
+domain is allowed regardless of its resolved subnet, and an unlisted domain is
+allowed if its resolved IP matches a CIDR rule. Both internal and public
+domains are supported. An explicit `{"targets": []}` denies every target;
+invalid rules fail at startup or reload.
+
+The policy is enforced on the client for every tunneled connection. Each
+Connect request resolves the target once on the client and dials only checked
+IPs, preventing DNS rebinding. A denied target replies with a per-connection
+error without closing the WebSocket tunnel. With `-target-dial-log`, policy
+denials (`result=deny`) and dial failures (`result=dial_error`) are logged
+without request paths or credentials. `SIGHUP` reloads the policy atomically
+and keeps the previous snapshot if the new file is invalid; reloads apply to
+newly established connections only. In Kubernetes, mount the file from a
+ConfigMap without `subPath` so updates propagate, then send `SIGHUP` to the
+client process.
+
+This governs only traffic entering the client's network through the tunnel;
+agent local direct connections (`direct_without_client_id`) are unaffected.
+See [docs/t1-target-acl-design.md](docs/t1-target-acl-design.md) for the full
+design, including the optional server-side fast-fail path.
+
 ### Single-listener compatibility mode
 
 Single mode preserves the legacy command shape, but `/connect` and `/client/...`
@@ -963,12 +1011,9 @@ mvn compile exec:java -Dexec.mainClass=com.liuchun2000.rdgw.examples.SimpleExamp
   peer certificates must chain to the system CA store. By default the example
   client uses the same network access as direct requests from the client host;
   when `-target-allowlist-file` is unset, no allowlist authorizer or custom
-  dialer is installed, preserving the original dialing behavior.
-  `-target-allowlist-file` restricts which targets can be dialed through the
-  tunnel (exact host, `*.suffix`, CIDR, optional ports). Rules for host names
-  and resolved-IP CIDRs are combined with OR, so a domain matching a host rule
-  is allowed regardless of its resolved subnet, and a domain matching a CIDR
-  via its resolved IP is allowed even if the domain is not listed.
+  dialer is installed, preserving the original dialing behavior. See
+  [Client target allowlist](#client-target-allowlist) for the allowlist format
+  and matching semantics.
 - The server does not originate WebSocket ping frames for client sessions. It
   relies on the client sending periodic ping frames; the example client does
   this automatically. Custom clients must implement the same heartbeat or the
