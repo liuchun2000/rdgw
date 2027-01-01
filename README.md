@@ -41,34 +41,45 @@ applied in both directions. `connection` also supports TCP half-close through
 ```mermaid
 flowchart TB
     subgraph ServerProcess["Server process"]
-        Server["Server<br/>PeerID / PeerToken<br/>authorizer / ClientConnectAuthorizer / errorWriter<br/>peers: map[peerID]peer"]
-        SM["sessionManager<br/>clients: map[clientKey][]*Session<br/>peers: map[peerKey][]*Session<br/>listeners: map[sessionListener]*notificationQueue<br/>getDialer / add / remove / listClients / disconnect"]
+        direction LR
+        Server["Server<br/>PeerID / PeerToken<br/>authorizer / ClientConnectAuthorizer<br/>errorWriter / peers map[peerID]peer"]
+        SM["sessionManager<br/>clients: map[clientKey][]*Session<br/>peers: map[peerKey][]*Session<br/>listeners: map[sessionListener]*notificationQueue<br/>getDialer / add / remove<br/>listClients / disconnect"]
+        PeerCfg["peer<br/>url / id / token / cancel<br/>outbound WebSocket"]
+        PeerHandshake["peer /connect handshake<br/>X-API-Tunnel-ID<br/>X-API-Tunnel-Token"]
         Server --> SM
-        Server --> PeerCfg["peer<br/>url / id / token / cancel<br/>outbound WebSocket"]
-        PeerCfg -->|"AddPeer / RemovePeer"| PeerHandshake["peer /connect handshake<br/>X-API-Tunnel-ID / X-API-Tunnel-Token"]
-        SM --> Session
+        Server --> PeerCfg
+        PeerCfg -->|"AddPeer / RemovePeer"| PeerHandshake
+    end
 
-        Session["Session (server role; client flag selects client behavior)<br/>clientKey / sessionKey / client bool<br/>conn: wsConn / conns: map[connID]*connection<br/>remoteClientKeys: map[clientKey]map[sessionKey]bool<br/>auth: ConnectAuthorizer / dialer: Dialer<br/>protocolVersion / nextConnID / maxSeenConnID<br/>connectLock / syncLock / pingCancel / pingWait"]
-        Session --> WS["wsConn interface<br/>Close / NextReader / WriteControl / WriteMessage"]
-        WS --> WSW["wsWrapper<br/>conn: *websocket.Conn<br/>writeMu / connectedAt / lastHeartbeat<br/>read deadline + Ping/Pong handlers"]
-        Session --> Conn["connection<br/>virtual net.Conn + CloseWrite<br/>connID / addr{proto,address} / session<br/>buffer: *readBuffer / backPressure<br/>err / writeDeadline"]
-        Conn --> RB["readBuffer<br/>id / buf: bytes.Buffer / cond / deadline / err<br/>backPressure / readCount / offerCount<br/>pauseThreshold = MaxBuffer / 8<br/>resumeThreshold = MaxBuffer / 32<br/>hard limit = 2 * MaxBuffer (4 MiB)"]
-        RB --> BP["backPressure<br/>cond / c: *connection<br/>paused / closed / ctrlMu / sentPause<br/>Wait / Pause / Resume / OnPause / OnResume"]
-        BP -. "Pause / Resume control frames" .-> WS
-        Session -. "Connect / Data / Error / CloseWrite" .-> WSW
-        SM -. "session events to listener Sessions" .-> Session
+    subgraph SessionModule["Session and transport"]
+        direction LR
+        Session["Session (client flag selects behavior)<br/>clientKey / sessionKey / client<br/>conn: wsConn<br/>conns: map[connID]*connection<br/>remoteClientKeys<br/>auth: ConnectAuthorizer / dialer: Dialer<br/>protocolVersion / nextConnID / maxSeenConnID<br/>connectLock / syncLock / pingCancel / pingWait"]
+        WS["wsConn interface<br/>Close / NextReader<br/>WriteControl / WriteMessage"]
+        WSW["wsWrapper<br/>conn: *websocket.Conn<br/>writeMu / connectedAt / lastHeartbeat<br/>read deadline + Ping/Pong handlers"]
+        Session --> WS --> WSW
+    end
+
+    subgraph ConnModule["Per-connection buffering and backpressure"]
+        direction LR
+        Conn["connection<br/>virtual net.Conn + CloseWrite<br/>connID / addr{proto, address}<br/>session / err / writeDeadline<br/>buffer: *readBuffer<br/>backPressure: *backPressure"]
+        RB["readBuffer<br/>id / buf: bytes.Buffer<br/>cond / deadline / err / backPressure<br/>readCount / offerCount<br/>pauseThreshold = MaxBuffer / 8<br/>resumeThreshold = MaxBuffer / 32<br/>hard limit = 2 * MaxBuffer (4 MiB)"]
+        BP["backPressure<br/>cond / c: *connection<br/>paused / closed<br/>ctrlMu / sentPause<br/>Wait / Pause / Resume<br/>OnPause / OnResume"]
+        Conn --> RB --> BP
     end
 
     subgraph ClientProcess["Client process"]
+        direction LR
         Connect["ConnectToProxy / ClientConnectWithOpts<br/>backoff / URL resolution / LocalDialer"]
-        CSession["Client Session<br/>client=true / conn: wsConn<br/>auth: ConnectAuthorizer / dialer: Dialer"]
+        CSession["Client Session<br/>client = true / conn: wsConn<br/>auth: ConnectAuthorizer / dialer: Dialer"]
         ClientDial["clientDial + pipe<br/>resolve and dial target once<br/>TCP half-close"]
-        Connect --> CSession
-        CSession --> ClientDial
-        ClientDial --> TargetConn["Target connection"]
+        TargetConn["Target connection"]
+        Connect --> CSession --> ClientDial --> TargetConn
     end
 
-    WSW <-->|"single WebSocket per client or peer session<br/>binary messages, 4 MiB frame limit"| CSession
+    ServerProcess -->|"sessionManager tracks sessions<br/>clients / peers / listeners"| SessionModule
+    SessionModule -->|"Session creates one connection per connID<br/>Pause / Resume control frames"| ConnModule
+    SessionModule <-->|"single WebSocket per client or peer session<br/>binary messages, 4 MiB frame limit"| ClientProcess
+    ConnModule ~~~ ClientProcess
 ```
 
 #### Wire protocol messages
@@ -96,52 +107,76 @@ fallback on one listener for compatibility. SOCKS5 is always a separate
 listener when `-socks5-listen` is set.
 
 ```mermaid
-flowchart LR
-    subgraph Workloads["Callers / workloads"]
+flowchart TB
+    subgraph Callers["Callers / workloads"]
+        direction LR
         Direct["Direct caller<br/>curl / SDK / SSH / Prometheus"]
-        App["Application container"]
-        Agent["rdgw side-agent<br/>proxy or transparent mode<br/>MITM CA / bypass_hosts / direct fallback"]
-        App --> Agent
+        App["Application container"] --> Agent["rdgw side-agent<br/>proxy or transparent mode<br/>MITM CA / bypass_hosts<br/>direct fallback"]
     end
 
-    subgraph Listeners["Server listeners"]
+    subgraph ConnectEntryModule["Tunnel entry: /connect"]
+        direction LR
         ConnectEntry["/connect listener<br/>GET + WebSocket only<br/>client auth: X-Tunnel-ID + X-Tunnel-Token<br/>optional Origin allowlist"]
-        ProxyEntry["proxy listener<br/>/client/{id}/{scheme}/{host}/...<br/>or Rdgw-Client-Id / Rdgw-Scheme / Rdgw-Host on any path<br/>/metrics"]
-        SocksEntry["SOCKS5 listener<br/>username = clientID<br/>password = caller token when enabled<br/>TCP CONNECT only"]
+        ClientAuth{"client auth store<br/>+ optional Origin allowlist"}
+        AddSession["sessionManager.add<br/>append Session to clients[clientKey]"]
+        NotifyPeers["notify session listeners<br/>AddClient / RemoveClient to peers"]
+        Reject["400 / 401 / 403"]
+        ConnectEntry --> ClientAuth
+        ClientAuth -->|accepted| AddSession --> NotifyPeers
+        ClientAuth -->|rejected| Reject
     end
 
-    Direct --> ProxyEntry
-    Direct --> SocksEntry
-    Agent -->|"HTTP/HTTPS/WS/WSS + Rdgw-* headers<br/>X-Proxy-Token"| ProxyEntry
-    Agent -->|"bypass_hosts / CONNECT"| SocksEntry
-    Agent -. "no client ID or non-HTTP<br/>direct via SO_ORIG_DST" .-> DirectTarget["Original target without tunnel"]
-    DirectTarget --> Target["Target service"]
+    subgraph ProxyModule["HTTP / WebSocket proxy entry"]
+        direction LR
+        ProxyEntry["proxy listener<br/>/client/{id}/{scheme}/{host}/...<br/>or on any path:<br/>Rdgw-Client-Id / Rdgw-Scheme / Rdgw-Host<br/>/metrics"]
+        ProxyAuth{"-proxy-auth-file set?"}
+        Resolve["resolveProxyTarget<br/>clientKey + scheme + target host/path"]
+        Rewrite["ReverseProxy rewrite<br/>strip X-Proxy-Token and Rdgw-*<br/>set Host and X-Forwarded-Proto/Host"]
+        ProxyDial["per-client http.Transport<br/>Server.Dialer(clientKey)"]
+        ProxyEntry --> ProxyAuth
+        ProxyAuth -->|"yes: require X-Proxy-Token<br/>401 if missing or invalid"| Resolve
+        ProxyAuth -->|"no"| Resolve
+        Resolve --> Rewrite --> ProxyDial
+    end
 
-    ProxyEntry --> ProxyAuth{"-proxy-auth-file set?"}
-    ProxyAuth -->|"yes"| VerifyToken["require X-Proxy-Token<br/>401 if missing or invalid"]
-    ProxyAuth -->|"no"| Resolve["resolveProxyTarget<br/>clientKey + scheme + target host/path"]
-    VerifyToken --> Resolve
-    Resolve --> Rewrite["ReverseProxy rewrite<br/>strip X-Proxy-Token and Rdgw-*<br/>set Host and X-Forwarded-Proto/Host"]
-    Rewrite --> ProxyDial["per-client http.Transport<br/>Server.Dialer(clientKey)"]
-    SocksEntry --> SocksAuth["SOCKS5 auth<br/>client exists + optional password token"]
-    SocksAuth --> SocksDial["Server.Dialer(clientKey)"]
+    subgraph SocksModule["SOCKS5 entry"]
+        direction LR
+        SocksEntry["SOCKS5 listener<br/>TCP CONNECT only"]
+        SocksAuth["SOCKS5 auth<br/>username = clientID<br/>client exists + optional password token"]
+        SocksDial["Server.Dialer(clientKey)"]
+        SocksEntry -->|"username / password"| SocksAuth --> SocksDial
+    end
 
-    ConnectEntry --> ClientAuth{"client auth store + optional Origin allowlist"}
-    ClientAuth -->|"accepted"| AddSession["sessionManager.add<br/>clients[clientKey] append Session"]
-    ClientAuth -->|"rejected"| Reject["400 / 401 / 403"]
-    AddSession --> NotifyPeers["notify session listeners<br/>AddClient / RemoveClient to peers"]
+    subgraph RoutingModule["Session selection and routing"]
+        direction LR
+        Select{"sessionManager.getDialer"}
+        Local["local Session<br/>prefer responsive session<br/>fallback across local sessions"]
+        PeerRoute["peer Session<br/>forward Connect with clientKey::proto"]
+        PeerServer["Peer rdgw server<br/>same sessionManager routing"]
+        NoSession["ErrNoSession<br/>502 / SOCKS5 REP 0x04"]
+        Select -->|"local client session exists"| Local
+        Select -->|"no local; peer knows clientKey"| PeerRoute
+        PeerRoute --> PeerServer --> Local
+        Select -->|"no session"| NoSession
+    end
 
-    ProxyDial --> Select{"sessionManager.getDialer"}
-    SocksDial --> Select
-    Select -->|"local client session exists"| Local["local Session<br/>prefer responsive session<br/>fallback across local sessions"]
-    Select -->|"no local; peer knows clientKey"| PeerRoute["peer Session<br/>forward Connect with clientKey::proto"]
-    Select -->|"no session"| NoSession["ErrNoSession<br/>502 / SOCKS5 REP 0x04"]
-    PeerRoute --> PeerServer["Peer rdgw server<br/>same sessionManager routing"]
-    PeerServer --> Local
+    subgraph TunnelTargetModule["Tunnel, direct fallback and target"]
+        direction LR
+        Tunnel["WebSocket tunnel<br/>Connect / Data / Pause / Resume<br/>Error / CloseWrite"]
+        Client["rdgw client<br/>ConnectAuthorizer / target allowlist<br/>LocalDialer resolves once<br/>pipe + half-close"]
+        DirectTarget["Original target<br/>direct dial, no tunnel"]
+        Target["Target service"]
+        Tunnel --> Client --> Target
+        DirectTarget --> Target
+    end
 
-    Local --> Tunnel["WebSocket tunnel<br/>Connect / Data / Pause / Resume / Error / CloseWrite"]
-    Tunnel --> Client["rdgw client<br/>ConnectAuthorizer / target allowlist<br/>LocalDialer resolves once<br/>pipe + half-close"]
-    Client --> Target
+    Callers -->|"HTTP/HTTPS/WS/WSS + Rdgw-* headers<br/>X-Proxy-Token"| ProxyModule
+    Callers -->|"bypass_hosts / CONNECT"| SocksModule
+    Callers -. "no client ID or non-HTTP<br/>direct via SO_ORIG_DST" .-> TunnelTargetModule
+    ConnectEntryModule -. "registers client sessions" .-> RoutingModule
+    ProxyModule -->|"Server.Dialer(clientKey)"| RoutingModule
+    SocksModule -->|"Server.Dialer(clientKey)"| RoutingModule
+    RoutingModule -->|"selected local or peer session"| TunnelTargetModule
 ```
 
 ### Session establishment and heartbeat
