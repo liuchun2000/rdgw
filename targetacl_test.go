@@ -1,11 +1,16 @@
 package rdgw
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/sirupsen/logrus"
 )
 
 func TestParseTargetACL(t *testing.T) {
@@ -187,8 +192,69 @@ func TestTargetACLDialUsesResolvedIP(t *testing.T) {
 	if denied.Allow("tcp", "127.0.0.1:"+portStr) {
 		t.Fatal("literal IP outside CIDR should be denied")
 	}
-	if _, err := denied.Dial(context.Background(), "tcp", "127.0.0.1:"+portStr); err == nil {
-		t.Fatal("Dial should reject IP outside CIDR")
+	if _, err := denied.Dial(context.Background(), "tcp", "127.0.0.1:"+portStr); !errors.Is(err, ErrTargetNotAllowed) {
+		t.Fatalf("Dial error = %v, want ErrTargetNotAllowed", err)
+	}
+}
+
+func TestTargetACLDialResolvedClassifiesDecisions(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	portStr := strconv.Itoa(port)
+	_ = ln.Close() // 该端口无人监听，用于稳定触发拨号失败。
+
+	acl, err := ParseTargetACL([]byte(`{"targets": [{"hosts": ["127.0.0.1/32"], "ports": [` + portStr + `]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl.LogDeny = true
+	address := "target.example.com:" + portStr
+	allowedIP := net.IPAddr{IP: net.ParseIP("127.0.0.1")}
+	deniedIP := net.IPAddr{IP: net.ParseIP("203.0.113.9")}
+
+	cases := []struct {
+		name       string
+		ips        []net.IPAddr
+		wantDeny   bool
+		wantDialEr bool
+		wantPolicy bool
+	}{
+		{"all dial failures", []net.IPAddr{allowedIP}, false, true, false},
+		{"all policy denials", []net.IPAddr{deniedIP}, true, false, true},
+		{"denied then dial failure", []net.IPAddr{deniedIP, allowedIP}, true, true, false},
+		{"dial failure then denied", []net.IPAddr{allowedIP, deniedIP}, true, true, false},
+		{"no resolved addresses", nil, false, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			origOut := logrus.StandardLogger().Out
+			origLevel := logrus.GetLevel()
+			logrus.SetOutput(&buf)
+			logrus.SetLevel(logrus.WarnLevel)
+			defer func() {
+				logrus.SetOutput(origOut)
+				logrus.SetLevel(origLevel)
+			}()
+
+			_, err := acl.dialResolved(context.Background(), "tcp", address, "target.example.com", portStr, port, tc.ips)
+			if err == nil {
+				t.Fatal("expected dial error")
+			}
+			if got := errors.Is(err, ErrTargetNotAllowed); got != tc.wantPolicy {
+				t.Errorf("errors.Is(err, ErrTargetNotAllowed) = %v, want %v (err=%v)", got, tc.wantPolicy, err)
+			}
+			logs := buf.String()
+			if got := strings.Contains(logs, "result=deny"); got != tc.wantDeny {
+				t.Errorf("deny log = %v, want %v (logs=%s)", got, tc.wantDeny, logs)
+			}
+			if got := strings.Contains(logs, "result=dial_error"); got != tc.wantDialEr {
+				t.Errorf("dial_error log = %v, want %v (logs=%s)", got, tc.wantDialEr, logs)
+			}
+		})
 	}
 }
 

@@ -174,7 +174,7 @@ server 在发 Connect 帧之前已同时知道 `clientKey` 与目标地址，因
 
 ## 6. 测试与验收
 
-**单元测试**：精确主机、`*.suffix`（含裸域）、CIDR、IPv6 方括号、大小写归一化、端口区间、空数组 fail closed、非法规则启动失败、热加载成功与失败保留旧快照、`AllowResolved` IP 校验；域名命中后缀规则但解析 IP 不在 CIDR 白名单应允许，域名未命中域名规则但解析 IP 命中 CIDR 应允许、解析 IP 不命中 CIDR 应拒绝。
+**单元测试**：精确主机、`*.suffix`（含裸域）、CIDR、IPv6 方括号、大小写归一化、端口区间、空数组 fail closed、非法规则启动失败、热加载成功与失败保留旧快照、`AllowResolved` IP 校验；域名命中后缀规则但解析 IP 不在 CIDR 白名单应允许，域名未命中域名规则但解析 IP 命中 CIDR 应允许、解析 IP 不命中 CIDR 应拒绝；`Dial` 决策分类（全拒绝 / 全拨号失败 / 混合顺序 / 空解析结果）的日志类别与返回错误优先级。
 
 **集成测试**：
 1. 配置白名单后，非白名单目标在 client 侧被拒绝且不产生任何本地出站连接，调用方得到明确错误。
@@ -191,7 +191,7 @@ server 在发 Connect 帧之前已同时知道 `clientKey` 与目标地址，因
 - **不保护本地直连**：client ACL 只覆盖经隧道进入 client 网络的流量；agent 本地直连由调用方侧 NetworkPolicy / 安全组约束。
 - **网络互通部署的隔离边界**：若 agent 与 client 所在网络本身路由互通，本地直连与隧道流量在目标可达性上会重叠；按调用方侧 NetworkPolicy / 安全组明确 Pod 可直连的本地网段，即可保持「本地直连」与「client ACL 约束的隧道访问」两条路径的职责清晰。
 - **存量连接**：策略收紧不切断已建立的连接，需等待应用重连或主动重启会话。
-- **可观测性**：`-target-dial-log` 仅记录 `proto/address/result=deny`，不记录请求路径、查询串与凭据，对齐 README 的隐私约定；可选增加 `target_acl_denied_total` 指标。
+- **可观测性**：`-target-dial-log` 仅记录 `proto/address/result`（`deny` 或 `dial_error`）及必要的被拒 IP 或错误摘要，不记录请求路径、查询串与凭据，对齐 README 的隐私约定。策略拒绝与拨号失败分别在决策点记录、不共用错误槽位；`ErrTargetNotAllowed` 仅表示所有候选 IP 均被策略拒绝、未发起任何拨号，混合场景返回拨号错误并附被拒 IP 列表。可选增加 `target_acl_denied_total` 指标。
 
 ## 8. 实施顺序
 
