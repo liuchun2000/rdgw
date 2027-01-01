@@ -1213,7 +1213,9 @@ mvn compile exec:java -Dexec.mainClass=com.liuchun2000.rdgw.examples.SimpleExamp
   HTML, JavaScript, CSS, redirects, cookies, or absolute resource URLs, so it is
   not a transparent whole-site reverse proxy.
 - Each WebSocket data message and each tunnel read buffer is limited to 4 MiB;
-  exceeding the limit closes the affected tunnel connection.
+  exceeding the limit closes the affected tunnel connection. `connection.Write`
+  automatically splits writes larger than 1 MiB into multiple Data messages, so
+  callers using the library API do not need to chunk large buffers themselves.
 - Connect control messages are limited to 266 bytes. Oversized target addresses
   are rejected instead of being truncated.
 - Peer TLS verification can be configured with `-peer-ca-file`; without it,
