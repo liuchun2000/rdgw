@@ -8,98 +8,272 @@ rdgw is a maintained fork of Rancher's
 import "github.com/liuchun2000/rdgw"
 ```
 
-remotedialer creates a two-way connection between a server and a client, so
-that a `net.Dial` can be performed on the server and actually connects to the
-client running services accessible on localhost or behind a NAT or firewall.
+rdgw creates a two-way connection between a server and a client, so that a
+`net.Dial` or `Session.Dial` can be performed on the server and actually connects
+to the client running services accessible on localhost or behind a NAT or
+firewall.
 
 Architecture
 ------------
 
 ### Abstractions
 
-remotedialer consists of structs that organize and abstract a TCP connection
-between a server and a client. Both client and server use ``Session``s, which
-provides a means to make a network connection to a remote endpoint and keep
-track of incoming connections. A server uses the ``Server`` object which
-contains a ``sessionManager`` which governs one or more ``Session``s, while a
-client creates a ``Session`` directly. A ``connection`` implements the
-``io.Reader`` and ``io.WriteCloser`` interfaces, so it can be read from and
-written to directly. The ``connection``'s internal ``readBuffer`` monitors the
-size of the data it is carrying and uses ``backPressure`` to pause incoming
-data transfer until the amount of data is below a threshold.
+rdgw consists of structs that organize and abstract a TCP connection between a
+server and a client. Both client and server use `Session`s, which provides a
+means to make a network connection to a remote endpoint and keep track of
+incoming connections. A server uses the `Server` object which contains a
+`sessionManager` that tracks local client sessions (`clients`), peer sessions
+(`peers`), and session listeners (`listeners`). A client creates a `Session`
+directly.
 
-![](./docs/remotedialer.png)
+A `Session` wraps its WebSocket connection as a `wsConn` (implemented by
+`wsWrapper`) and keeps a `conns` map of `connID` to `connection`. Server
+sessions also track `remoteClientKeys` learned from peers and the
+`ConnectAuthorizer` used to authorize client-initiated dials. Each `connection`
+is a virtual `net.Conn` multiplexed over the session WebSocket and identified by
+its `connID`. It carries a `readBuffer` and a `backPressure` controller. The
+`readBuffer` buffers
+inbound bytes and uses `backPressure` to send `Pause` and `Resume` control
+frames when the buffer crosses its high and low watermarks; backpressure can be
+applied in both directions. `connection` also supports TCP half-close through
+`CloseWrite`.
+
+```mermaid
+flowchart TB
+    subgraph ServerProcess["Server process"]
+        Server["Server<br/>PeerID / PeerToken<br/>authorizer / ClientConnectAuthorizer / errorWriter<br/>peers: map[peerID]peer"]
+        SM["sessionManager<br/>clients: map[clientKey][]*Session<br/>peers: map[peerKey][]*Session<br/>listeners: map[sessionListener]*notificationQueue<br/>getDialer / add / remove / listClients / disconnect"]
+        Server --> SM
+        Server --> PeerCfg["peer<br/>url / id / token / cancel<br/>outbound WebSocket"]
+        PeerCfg -->|"AddPeer / RemovePeer"| PeerHandshake["peer /connect handshake<br/>X-API-Tunnel-ID / X-API-Tunnel-Token"]
+        SM --> Session
+
+        Session["Session (server role; client flag selects client behavior)<br/>clientKey / sessionKey / client bool<br/>conn: wsConn / conns: map[connID]*connection<br/>remoteClientKeys: map[clientKey]map[sessionKey]bool<br/>auth: ConnectAuthorizer / dialer: Dialer<br/>protocolVersion / nextConnID / maxSeenConnID<br/>connectLock / syncLock / pingCancel / pingWait"]
+        Session --> WS["wsConn interface<br/>Close / NextReader / WriteControl / WriteMessage"]
+        WS --> WSW["wsWrapper<br/>conn: *websocket.Conn<br/>writeMu / connectedAt / lastHeartbeat<br/>read deadline + Ping/Pong handlers"]
+        Session --> Conn["connection<br/>virtual net.Conn + CloseWrite<br/>connID / addr{proto,address} / session<br/>buffer: *readBuffer / backPressure<br/>err / writeDeadline"]
+        Conn --> RB["readBuffer<br/>id / buf: bytes.Buffer / cond / deadline / err<br/>backPressure / readCount / offerCount<br/>pauseThreshold = MaxBuffer / 8<br/>resumeThreshold = MaxBuffer / 32<br/>hard limit = 2 * MaxBuffer (4 MiB)"]
+        RB --> BP["backPressure<br/>cond / c: *connection<br/>paused / closed / ctrlMu / sentPause<br/>Wait / Pause / Resume / OnPause / OnResume"]
+        BP -. "Pause / Resume control frames" .-> WS
+        Session -. "Connect / Data / Error / CloseWrite" .-> WSW
+        SM -. "session events to listener Sessions" .-> Session
+    end
+
+    subgraph ClientProcess["Client process"]
+        Connect["ConnectToProxy / ClientConnectWithOpts<br/>backoff / URL resolution / LocalDialer"]
+        CSession["Client Session<br/>client=true / conn: wsConn<br/>auth: ConnectAuthorizer / dialer: Dialer"]
+        ClientDial["clientDial + pipe<br/>resolve and dial target once<br/>TCP half-close"]
+        Connect --> CSession
+        CSession --> ClientDial
+        ClientDial --> TargetConn["Target connection"]
+    end
+
+    WSW <-->|"single WebSocket per client or peer session<br/>binary messages, 4 MiB frame limit"| CSession
+```
+
+#### Wire protocol messages
+
+All messages travel as binary WebSocket messages carrying a type, connection ID
+where applicable, and payload. Protocol version negotiation uses the
+`X-Remotedialer-Protocol-Version` handshake header; peers that do not send it
+use the legacy format.
+
+| Message | Sent by | Purpose |
+|---|---|---|
+| `Data` | both ends | Application bytes for one `connID`. |
+| `Connect` | the session that dials | Ask the peer to open `proto`/`address` for one `connID`. Payload is limited to 266 bytes. |
+| `Error` | both ends | Close one virtual connection with an error; the reserved `REMOTEDIALER_CLOSE_WRITE` marker represents a TCP half-close and older peers close only that connection instead of the session. |
+| `Pause` / `Resume` | both ends | Backpressure control for one `connID`. |
+| `AddClient` / `RemoveClient` | peer session listener | Advertise or withdraw a remote `clientKey/sessionKey` learned through peering. |
+| `SyncConnections` / `SyncConnectionsTop` | client or peer session | Reconcile active connection IDs and close stale connections; the Top variant also carries the highest received connection ID so in-flight connections are not closed. |
+
+### Entry points and trust boundaries
+
+The server exposes separate entry points for tunnel establishment and caller
+traffic. Split mode keeps `/connect` separate from the proxy listener; single
+mode registers `/connect`, `/client/...`, `/metrics`, and the header-routing
+fallback on one listener for compatibility. SOCKS5 is always a separate
+listener when `-socks5-listen` is set.
+
+```mermaid
+flowchart LR
+    subgraph Workloads["Callers / workloads"]
+        Direct["Direct caller<br/>curl / SDK / SSH / Prometheus"]
+        App["Application container"]
+        Agent["rdgw side-agent<br/>proxy or transparent mode<br/>MITM CA / bypass_hosts / direct fallback"]
+        App --> Agent
+    end
+
+    subgraph Listeners["Server listeners"]
+        ConnectEntry["/connect listener<br/>GET + WebSocket only<br/>client auth: X-Tunnel-ID + X-Tunnel-Token<br/>optional Origin allowlist"]
+        ProxyEntry["proxy listener<br/>/client/{id}/{scheme}/{host}/...<br/>or Rdgw-Client-Id / Rdgw-Scheme / Rdgw-Host on any path<br/>/metrics"]
+        SocksEntry["SOCKS5 listener<br/>username = clientID<br/>password = caller token when enabled<br/>TCP CONNECT only"]
+    end
+
+    Direct --> ProxyEntry
+    Direct --> SocksEntry
+    Agent -->|"HTTP/HTTPS/WS/WSS + Rdgw-* headers<br/>X-Proxy-Token"| ProxyEntry
+    Agent -->|"bypass_hosts / CONNECT"| SocksEntry
+    Agent -. "no client ID or non-HTTP<br/>direct via SO_ORIG_DST" .-> DirectTarget["Original target without tunnel"]
+    DirectTarget --> Target["Target service"]
+
+    ProxyEntry --> ProxyAuth{"-proxy-auth-file set?"}
+    ProxyAuth -->|"yes"| VerifyToken["require X-Proxy-Token<br/>401 if missing or invalid"]
+    ProxyAuth -->|"no"| Resolve["resolveProxyTarget<br/>clientKey + scheme + target host/path"]
+    VerifyToken --> Resolve
+    Resolve --> Rewrite["ReverseProxy rewrite<br/>strip X-Proxy-Token and Rdgw-*<br/>set Host and X-Forwarded-Proto/Host"]
+    Rewrite --> ProxyDial["per-client http.Transport<br/>Server.Dialer(clientKey)"]
+    SocksEntry --> SocksAuth["SOCKS5 auth<br/>client exists + optional password token"]
+    SocksAuth --> SocksDial["Server.Dialer(clientKey)"]
+
+    ConnectEntry --> ClientAuth{"client auth store + optional Origin allowlist"}
+    ClientAuth -->|"accepted"| AddSession["sessionManager.add<br/>clients[clientKey] append Session"]
+    ClientAuth -->|"rejected"| Reject["400 / 401 / 403"]
+    AddSession --> NotifyPeers["notify session listeners<br/>AddClient / RemoveClient to peers"]
+
+    ProxyDial --> Select{"sessionManager.getDialer"}
+    SocksDial --> Select
+    Select -->|"local client session exists"| Local["local Session<br/>prefer responsive session<br/>fallback across local sessions"]
+    Select -->|"no local; peer knows clientKey"| PeerRoute["peer Session<br/>forward Connect with clientKey::proto"]
+    Select -->|"no session"| NoSession["ErrNoSession<br/>502 / SOCKS5 REP 0x04"]
+    PeerRoute --> PeerServer["Peer rdgw server<br/>same sessionManager routing"]
+    PeerServer --> Local
+
+    Local --> Tunnel["WebSocket tunnel<br/>Connect / Data / Pause / Resume / Error / CloseWrite"]
+    Tunnel --> Client["rdgw client<br/>ConnectAuthorizer / target allowlist<br/>LocalDialer resolves once<br/>pipe + half-close"]
+    Client --> Target
+```
+
+### Session establishment and heartbeat
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as rdgw client
+    participant Server as rdgw server
+    participant SM as sessionManager
+
+    Client->>Server: GET /connect (Upgrade: websocket)<br/>X-Tunnel-ID, X-Tunnel-Token, protocol version header
+    Server->>Server: validate client token and Origin allowlist
+    alt authentication failed
+        Server-->>Client: 400 / 401 / 403
+    else accepted
+        Server-->>Client: 101 Switching Protocols with negotiated version
+        Server->>SM: add(clientKey, wsConn, peer=false)
+        SM->>SM: clients[clientKey] append Session
+        SM->>SM: notify listeners with AddClient / RemoveClient
+        Client->>Client: NewClientSessionWithDialer, start ping loop
+        loop PingWriteInterval / SyncConnectionsInterval
+            Client->>Server: WebSocket Ping
+            Server-->>Client: WebSocket Pong
+            Client->>Client: refresh read deadline and lastHeartbeat
+            Client->>Server: SyncConnections / SyncConnectionsTop
+        end
+    end
+```
 
 ### Data flow
 
-![](./docs/remotedialer-flow.png)
-
 A client establishes a session with a server using the server's URL. The server
-upgrades the connection to a websocket connection which it uses to create a
-``Session``. The client then also creates a ``Session`` with the websocket
-connection.
+authenticates the client token and upgrades the connection to a WebSocket
+connection, which it uses to create a `Session`. The client also creates a
+`Session` over the same WebSocket. All virtual connections for that client are
+multiplexed over this single WebSocket using `connID`, and the client keeps the
+session alive with periodic ping/pong heartbeats.
 
-The client sits in front of some kind of HTTP server, most often a kubernetes
-API server, and acts as a reverse proxy for that HTTP resource. When a user
-requests a resource from this remote resource, request first goes to the
-remotedialer server. The application containing the server is responsible for
-routing the request to the right client connection.
+Callers do not talk to the WebSocket directly. The example server exposes
+separate entry points for different protocols and authentication layers:
 
-The request is sent through the websocket connection to the client and read
-into the client's connection buffer. A pipe is created between the client and
-the HTTP service which continually copies data between each socket. The request
-is forwarded through the pipe to the remote service, draining the buffer. The
-service's response is copied back to the client's buffer, and then forwarded
-back to the server and copied into the server connection's own buffer. As the
-user reads the response, the server's buffer is drained.
+- `/connect` accepts the client WebSocket connection and authenticates client
+  tokens (`X-Tunnel-ID` and `X-Tunnel-Token`).
+- HTTP/HTTPS/WS/WSS and SSE requests enter through the proxy listener, using
+  either `/client/{id}/{scheme}/{host}/...` paths or the three routing headers
+  (`Rdgw-Client-Id`, `Rdgw-Scheme`, `Rdgw-Host`). When `-proxy-auth-file` is
+  configured, callers also send `X-Proxy-Token`.
+- `/metrics` exposes Prometheus metrics on the proxy listener.
+- An optional SOCKS5 listener accepts arbitrary TCP connections; the SOCKS5
+  username identifies the client and the password is the caller token when
+  caller authentication is enabled.
+- Split mode puts `/connect` and the proxy listener on separate addresses;
+  single mode shares one listener for compatibility.
 
-The pause/resume mechanism checks the size of the buffer for both the client
-and server. If it is greater than the threshold, a ``PAUSE`` message is sent
-back to the remote connection, as a suggestion not to send any more data. As
-the buffer is drained, either by the pipe to the remote HTTP service or the
-user's connection, the size is checked again. When it is lower than the
-threshold, a ``RESUME`` message is sent, and the data transfer may continue.
+The optional `agent/` sidecar intercepts application traffic and translates it
+into header-routed requests to the server's proxy listener, or uses SOCKS5 for
+`bypass_hosts` traffic and local direct fallback when no client ID is present.
 
-### remotedialer in the Rancher ecosystem
+When a request reaches an entry point, the server:
 
-remotedialer is used to connect Rancher to the downstream clusters it manages,
-enabling a user agent to access the cluster through an endpoint on the Rancher
-server. remotedialer is used in three main ways:
+1. Authenticates the caller when caller authentication is configured and
+   resolves the target `clientKey`, scheme, and target host/port from the path
+   or routing headers (HTTP/WS), or from the SOCKS5 handshake.
+2. Calls `Server.Dialer(clientKey)`. `sessionManager.getDialer` chooses a local
+   client session when available, preferring a session that is still answering
+   heartbeats, and otherwise falls back to a peer session that has learned the
+   client key through `AddClient` notifications.
+3. For the selected session, `Session.serverConnect` allocates a connection ID,
+   creates a `connection` with its own `readBuffer`, and sends a `Connect`
+   control frame containing the protocol and target address.
+4. The client's `Session.clientConnect` checks `ConnectAuthorizer` (the example
+   client enforces `-target-allowlist-file` here), dials the target through its
+   local `Dialer`, and runs a bidirectional `pipe` between the target
+   connection and the virtual connection.
+5. Request bytes are sent as `Data` frames carrying the connection ID and
+   copied to the target; response bytes return the same way through the server
+   connection buffer to the HTTP reverse proxy, SOCKS5 relay, or side-agent.
+   `Pause` and `Resume` frames apply backpressure, `Error` frames with the
+   close-write marker implement TCP half-close, and `Error` frames close a
+   single virtual connection without closing the WebSocket session.
 
-#### Agent config and tunnel server
+For peering, `AddClient` / `RemoveClient` notifications advertise remote client
+keys to peer sessions, and `SyncConnections` / `SyncConnectionsTop` reconcile
+active connection IDs so stale connections are closed. Peer connections use the
+same WebSocket session and message protocol.
 
-When the agent starts, it initially makes a client connection to the endpoint
-`/v3/connect/register`, which runs an authorizer that sets some initial data
-about the node. The agent continues to connect to the endpoint `/v3/connect` on
-a loop. On each connection, it runs an OnConnect handler which pulls down node
-configuration data from `/v3/connect/config`.
+```mermaid
+sequenceDiagram
+    participant Caller as Caller / side-agent
+    participant Entry as Server entry
+    participant Manager as sessionManager
+    participant SS as Server Session
+    participant CS as Client Session
+    participant Target as Target service
 
-#### Steve Aggregation
+    Caller->>Entry: HTTP/HTTPS/WS/WSS request or SOCKS5 CONNECT
+    Entry->>Entry: authenticate caller, resolve clientKey and target
+    Entry->>Manager: Server.Dialer(clientKey)
+    alt local client session is available
+        Manager-->>Entry: local Session
+    else peer session knows the client key
+        Manager-->>Entry: peer Session
+    end
+    Entry->>SS: Dial(ctx, proto, target)
+    SS->>SS: allocate connID and create connection/readBuffer
+    SS->>CS: WebSocket Connect frame with connID, proto, target
+    CS->>CS: ConnectAuthorizer check, resolve target once
+    Note over CS: denied target or dial error returns Error for this connID only
+    CS->>Target: dial target
+    Entry->>SS: write request or relayed bytes
+    SS->>CS: WebSocket Data frame with connID and bytes
+    CS->>Target: pipe bytes, half-close aware
+    Target-->>CS: response bytes
+    CS-->>SS: WebSocket Data frame with connID and bytes
+    SS-->>Entry: buffered read
+    Entry-->>Caller: response or relayed bytes
+    Note over SS,CS: Pause/Resume apply backpressure, CloseWrite and Error close one connID
+```
 
-The steve aggregation server on the agent establishes a remotedialer Session
-with Rancher, making the steve API on the downstream cluster accessible from
-the Rancher server and facilitating resource watches.
+### High availability (peering)
 
-#### Health Check
-
-The clusterconnected controller in Rancher uses the established tunnel to check
-that clusters are still responsive and sets alert conditions on the cluster
-object if they are not.
-
-#### HA operation (peering)
-
-remotedialer supports a mode where multiple servers can be configured as peers.
-In that mode all servers maintain a mapping of all remotedialer client connections
-to all other servers, and can route incoming requests appropriately.
-
-Therefore, http requests referring any of the remotedialer clients can be resolved
-by any of the peer servers. This is useful for high availability, and Rancher
-leverages that functionality to distribute downstream clusters (running agents
-acting as remotedialer clients) among replica pods (acting as remotedialer
-server peers). In case one Rancher replica pod breaks down, Rancher will
-reassign its downstream clusters to others.
-
-Peers authenticate to one another via a shared token.
+Multiple rdgw servers can be connected as peers using `Server.AddPeer` or the
+`-peers` flag. Each server keeps local client sessions in
+`sessionManager.clients` and peer sessions in `sessionManager.peers`. Peer
+sessions advertise remote client keys through `AddClient` / `RemoveClient`, so
+any peer can route requests for a client connected to another peer. Incoming
+peer connections are authenticated against the configured peer ID and token
+pairs. rdgw itself does not reassign clients between servers; clients reconnect
+to their configured `/connect` URL, and a gateway, load balancer, or external
+orchestration decides which server they reach. See
+[HA peering](#ha-peering) for flags and examples.
 
 Running Locally
 ---------------
