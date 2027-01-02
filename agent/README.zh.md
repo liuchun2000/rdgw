@@ -252,7 +252,7 @@ volumes:
 
 - Pod 内容器共享 network namespace，因此一条 OUTPUT 规则即可覆盖同 Pod 所有业务容器的出站 TCP。
 - `10.233.0.0/16` 与 `10.96.0.0/12` 分别示例 Pod CIDR 与 Service ClusterIP CIDR，需替换为实际集群网段（Headless Service 解析为 Pod IP，由 Pod CIDR 覆盖；ClusterIP 由 Service CIDR 覆盖）。同时排除两者可避免 kube-proxy 在 `nat/OUTPUT` 先将 ClusterIP DNAT 为 Pod IP 导致按 Service CIDR 匹配失效。集群节点 IP 网段如需直连也应一并 `RETURN`。
-- **网段不重叠是前提**：server 侧 K8s 的 Pod/Service CIDR 不得与任何 rdgw client 内网网段重叠，否则访问该 client 的目标 IP 会被本地网段规则放行、无法进入 agent；地址规划阶段应为 server 侧分配独立网段。
+- **网段不重叠是前提**：server 侧 agent 集群的 Pod CIDR、Service CIDR、节点网段（以及 `RETURN` 列表中的 metadata 等排除项）不得与任何需要通过隧道访问的 client 内部目标网段重叠。iptables 在 `OUTPUT` 链按目的 IP 匹配，先于域名、SNI 和 `Rdgw-Client-Id` 判定；命中 `RETURN` 的流量不会进入 agent，因此这类访问会被当作本地流量送到本地集群或直接不可达，而不是走隧道。该约束与 client 侧是否为 K8s 无关（client 使用默认 K8s 网段反而是最常见冲突场景）；地址规划阶段应为 server 侧分配独立网段。发生重叠时需更换 server 侧网段，或对该部分目标改用显式代理 / SOCKS5 绕开 iptables 的 IP 匹配。
 - `REDIRECT` 在 Linux 下由 agent 通过 `SO_ORIG_DST` 读取原始目的 IP:Port，避免非 443 端口被误判；非 Linux 平台回退到 `SNI:443`。
 - Linux <4.18 内核使用 `iptables-nft` 时，需要注册空的 `PREROUTING`/`POSTROUTING` NAT 钩子，否则 `OUTPUT` 的 `REDIRECT` 虽命中规则但 TCP 握手会超时；这两条 `RETURN` 不改变流量，且不需要调整 `ip_forward`、`route_localnet` 或 `rp_filter`，也不需要特权 initContainer。同一 netns 内不要混用 `iptables-legacy` 与 `iptables-nft` 的 NAT 规则：4.18 前内核无法同时注册两套 NAT 钩子。
 - UDP（DNS）、ICMP、Unix domain socket、HTTP/3（QUIC/UDP 443）不受 TCP 重定向影响。
